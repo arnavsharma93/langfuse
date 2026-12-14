@@ -420,6 +420,12 @@ describe("AI Gateway MCP servers tRPC router", () => {
   });
 
   it("manages OAUTH_SHARED and OAUTH_USER configs without leaking clientSecret to VIEWER reads", async () => {
+    Object.assign(env, {
+      LANGFUSE_AI_GATEWAY_ENABLED: "true",
+      LANGFUSE_AI_GATEWAY_DEPLOYED: "true",
+      NEXT_PUBLIC_LANGFUSE_CLOUD_REGION: "STAGING",
+    });
+
     const orgId = await createOrganization("OAuth MCP Org");
     const owner = await createUser("OAuth Owner");
     const viewer = await createUser("OAuth Viewer");
