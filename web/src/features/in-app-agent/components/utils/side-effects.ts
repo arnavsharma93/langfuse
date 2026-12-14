@@ -2,6 +2,8 @@ import type { InAppAgentLangfuseMcpToolName } from "@langfuse/shared/in-app-agen
 import { safeJsonParse } from "@langfuse/shared";
 import {
   IN_APP_AGENT_TOOL_REJECTION_ERROR_CODE,
+  InAppAgentBatchResultSchema,
+  isInAppAgentBatchToolName,
   type AgUiMessage,
 } from "@langfuse/shared/in-app-agent";
 
@@ -171,12 +173,34 @@ const IN_APP_AGENT_TOOL_TRPC_INVALIDATION_TARGETS = {
   readonly InAppAgentTrpcInvalidationTarget[]
 >;
 
-function getInAppAgentTrpcInvalidationTargets(toolName: string) {
+function getInAppAgentTrpcInvalidationTargets(
+  toolName: string,
+  toolResult?: unknown,
+): readonly InAppAgentTrpcInvalidationTarget[] {
+  // A batch writes through its steps, so refresh what each succeeded step touched.
+  if (isInAppAgentBatchToolName(toolName)) {
+    return getSucceededBatchStepToolNames(toolResult).flatMap((stepToolName) =>
+      getInAppAgentTrpcInvalidationTargets(`langfuse_${stepToolName}`),
+    );
+  }
+
   return (
     IN_APP_AGENT_TOOL_TRPC_INVALIDATION_TARGETS[
       toolName as keyof typeof IN_APP_AGENT_TOOL_TRPC_INVALIDATION_TARGETS
     ] ?? []
   );
+}
+
+function getSucceededBatchStepToolNames(toolResult: unknown): string[] {
+  const parsedResult =
+    typeof toolResult === "string" ? safeJsonParse(toolResult) : toolResult;
+  const batchResult = InAppAgentBatchResultSchema.safeParse(parsedResult);
+
+  return batchResult.success
+    ? batchResult.data.steps
+        .filter((step) => step.status === "ok")
+        .map((step) => step.tool)
+    : [];
 }
 
 function shouldPerformToolSideEffects(toolError: unknown) {
@@ -260,6 +284,8 @@ export type CompletedToolCall = {
   toolCallId: string;
   toolName: string;
   toolError?: unknown;
+  /** Only read for tools whose result names further side effects (batches). */
+  toolResult?: unknown;
 };
 
 /**
@@ -270,7 +296,10 @@ export type CompletedToolCall = {
 export function getCompletedToolCalls(
   messages: readonly AgUiMessage[],
 ): CompletedToolCall[] {
-  const toolCalls = new Map<string, Omit<CompletedToolCall, "toolError">>();
+  const toolCalls = new Map<
+    string,
+    Omit<CompletedToolCall, "toolError" | "toolResult">
+  >();
   const toolResults = new Map<string, Extract<AgUiMessage, { role: "tool" }>>();
 
   for (const message of messages) {
@@ -292,7 +321,9 @@ export function getCompletedToolCalls(
   return Array.from(toolCalls.values()).flatMap((toolCall) => {
     const result = toolResults.get(toolCall.toolCallId);
     // No result message means the call never completed, so nothing was written.
-    return result ? [{ ...toolCall, toolError: result.error }] : [];
+    return result
+      ? [{ ...toolCall, toolError: result.error, toolResult: result.content }]
+      : [];
   });
 }
 
@@ -325,6 +356,7 @@ export function performToolSideEffectsForCompletedToolCalls({
 
     for (const target of getInAppAgentTrpcInvalidationTargets(
       toolCall.toolName,
+      toolCall.toolResult,
     )) {
       targets.add(target);
     }
