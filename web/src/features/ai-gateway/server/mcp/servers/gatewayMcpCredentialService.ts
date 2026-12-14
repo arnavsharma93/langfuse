@@ -21,6 +21,7 @@ import {
 } from "@/src/features/ai-gateway/types/gatewayMcpServer";
 import { auditLog } from "@/src/features/audit-logs/auditLog";
 import type { OrgAuthedContext } from "@/src/server/api/trpc";
+import { GatewayMcpOAuthService } from "./gatewayMcpOAuthService";
 import { GatewayMcpServerRepository } from "./gatewayMcpServerRepository";
 import { invalidateGatewayMcpToolsCache } from "./gatewayMcpToolCatalogService";
 
@@ -34,9 +35,11 @@ export type DecryptedMcpAuthHeader = {
 
 export class GatewayMcpCredentialService {
   private readonly repo: GatewayMcpServerRepository;
+  private readonly oauthService: GatewayMcpOAuthService;
 
   constructor(prisma: PrismaClient) {
     this.repo = new GatewayMcpServerRepository(prisma);
+    this.oauthService = new GatewayMcpOAuthService(prisma);
   }
 
   encryptCredential(secretValue: string): string {
@@ -239,7 +242,7 @@ export class GatewayMcpCredentialService {
     serverId: string;
     session: OrgAuthedContext["session"];
   }): Promise<{ serverId: string; hasUserCredential: false }> {
-    const server = await this.repo.findById({
+    const server = await this.repo.findByIdWithCredentials({
       organizationId: params.organizationId,
       id: params.serverId,
     });
@@ -253,6 +256,26 @@ export class GatewayMcpCredentialService {
       serverId: server.id,
       userIds: [userId],
     });
+
+    if (server.authType === "OAUTH_USER" && server.oauthConfig) {
+      const serverSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
+        server.encryptedCredential,
+      );
+      await Promise.all(
+        deletedRows.map(async (row) => {
+          const token = GatewayMcpOAuthService.decryptUserTokenPayload(
+            row.encryptedCredential,
+          );
+          if (token && server.oauthConfig) {
+            await this.oauthService.revokeTokenBestEffort({
+              oauthConfig: server.oauthConfig,
+              clientSecret: serverSecrets?.clientSecret ?? null,
+              token,
+            });
+          }
+        }),
+      );
+    }
 
     await Promise.all([
       invalidateGatewayMcpUserCredentialCache(
@@ -299,7 +322,10 @@ export class GatewayMcpCredentialService {
     if (!server) {
       throw new LangfuseNotFoundError("MCP server not found");
     }
-    if (server.authType !== "API_KEY_USER") {
+    if (
+      server.authType !== "API_KEY_USER" &&
+      server.authType !== "OAUTH_USER"
+    ) {
       return { credentials: [], totalCount: 0 };
     }
     const { credentials, totalCount } = await this.repo.listUserCredentials({
@@ -320,6 +346,7 @@ export class GatewayMcpCredentialService {
           image: row.user.image,
         },
         displaySecretKey: row.displaySecretKey,
+        expiresAt: row.expiresAt,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       })),
@@ -333,7 +360,7 @@ export class GatewayMcpCredentialService {
     userIds: readonly string[];
     session: OrgAuthedContext["session"];
   }): Promise<{ revokedCount: number }> {
-    const server = await this.repo.findById({
+    const server = await this.repo.findByIdWithCredentials({
       organizationId: params.organizationId,
       id: params.serverId,
     });
@@ -347,6 +374,26 @@ export class GatewayMcpCredentialService {
       serverId: server.id,
       userIds: uniqueUserIds,
     });
+
+    if (server.authType === "OAUTH_USER" && server.oauthConfig) {
+      const serverSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
+        server.encryptedCredential,
+      );
+      await Promise.all(
+        deletedRows.map(async (row) => {
+          const token = GatewayMcpOAuthService.decryptUserTokenPayload(
+            row.encryptedCredential,
+          );
+          if (token && server.oauthConfig) {
+            await this.oauthService.revokeTokenBestEffort({
+              oauthConfig: server.oauthConfig,
+              clientSecret: serverSecrets?.clientSecret ?? null,
+              token,
+            });
+          }
+        }),
+      );
+    }
 
     await Promise.all([
       invalidateGatewayMcpUserCredentialCache(

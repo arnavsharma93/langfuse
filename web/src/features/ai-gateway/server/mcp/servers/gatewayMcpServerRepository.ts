@@ -1,10 +1,15 @@
-import type {
-  GatewayMcpAuthType,
-  GatewayMcpCapability,
+import {
+  type GatewayMcpAuthType,
+  type GatewayMcpCapability,
   Prisma,
-  PrismaClient,
+  type PrismaClient,
 } from "@langfuse/shared/src/db";
 import { escapeSqlLikePattern } from "@langfuse/shared/src/server";
+
+import {
+  type GatewayMcpStoredOAuthConfig,
+  GatewayMcpStoredOAuthConfigSchema,
+} from "@/src/features/ai-gateway/types/gatewayMcpServer";
 
 const mcpServerSelectWithCredentials = {
   id: true,
@@ -14,6 +19,7 @@ const mcpServerSelectWithCredentials = {
   authType: true,
   authHeaderName: true,
   authHeaderPrefix: true,
+  oauthConfig: true,
   encryptedCredential: true,
   disabledCapabilities: true,
   createdBy: true,
@@ -33,11 +39,17 @@ export type GatewayMcpServerRecord = {
   authType: GatewayMcpAuthType;
   authHeaderName: string | null;
   authHeaderPrefix: string | null;
+  oauthConfig: GatewayMcpStoredOAuthConfig | null;
   hasSharedCredential: boolean;
   disabledCapabilities: GatewayMcpCapability[];
   createdBy: string | null;
   createdAt: Date;
   updatedAt: Date;
+};
+
+export type GatewayMcpUserCredentialHint = {
+  displaySecretKey: string | null;
+  expiresAt: Date | null;
 };
 
 /** Execution-only record that retains encrypted credentials for resolve and tool discovery. */
@@ -166,6 +178,7 @@ export class GatewayMcpServerRepository {
     authType: GatewayMcpAuthType;
     authHeaderName: string | null;
     authHeaderPrefix: string | null;
+    oauthConfig?: GatewayMcpStoredOAuthConfig | null;
     encryptedCredential: string | null;
     disabledCapabilities: GatewayMcpCapability[];
     createdBy: string | null;
@@ -178,6 +191,10 @@ export class GatewayMcpServerRepository {
         authType: params.authType,
         authHeaderName: params.authHeaderName,
         authHeaderPrefix: params.authHeaderPrefix,
+        oauthConfig:
+          params.oauthConfig === undefined
+            ? Prisma.DbNull
+            : (params.oauthConfig ?? Prisma.DbNull),
         encryptedCredential: params.encryptedCredential,
         disabledCapabilities: params.disabledCapabilities,
         createdBy: params.createdBy,
@@ -195,6 +212,7 @@ export class GatewayMcpServerRepository {
     authType?: GatewayMcpAuthType;
     authHeaderName?: string | null;
     authHeaderPrefix?: string | null;
+    oauthConfig?: GatewayMcpStoredOAuthConfig | null;
     encryptedCredential?: string | null;
     disabledCapabilities?: GatewayMcpCapability[];
     clearUserCredentials?: boolean;
@@ -208,6 +226,9 @@ export class GatewayMcpServerRepository {
         : {}),
       ...(params.authHeaderPrefix !== undefined
         ? { authHeaderPrefix: params.authHeaderPrefix }
+        : {}),
+      ...(params.oauthConfig !== undefined
+        ? { oauthConfig: params.oauthConfig ?? Prisma.DbNull }
         : {}),
       ...(params.encryptedCredential !== undefined
         ? { encryptedCredential: params.encryptedCredential }
@@ -286,7 +307,7 @@ export class GatewayMcpServerRepository {
     organizationId: string;
     userId: string;
     serverIds: readonly string[];
-  }): Promise<Map<string, string | null>> {
+  }): Promise<Map<string, GatewayMcpUserCredentialHint>> {
     if (params.serverIds.length === 0) return new Map();
     const rows = await this.prisma.gatewayMcpUserCredential.findMany({
       where: {
@@ -294,12 +315,12 @@ export class GatewayMcpServerRepository {
         userId: params.userId,
         serverId: { in: [...params.serverIds] },
       },
-      select: { serverId: true, displaySecretKey: true },
+      select: { serverId: true, displaySecretKey: true, expiresAt: true },
     });
     return new Map(
-      rows.map(({ serverId, displaySecretKey }) => [
+      rows.map(({ serverId, displaySecretKey, expiresAt }) => [
         serverId,
-        displaySecretKey,
+        { displaySecretKey, expiresAt },
       ]),
     );
   }
@@ -309,13 +330,41 @@ export class GatewayMcpServerRepository {
     serverId: string;
     userId: string;
     encryptedCredential: string;
-    displaySecretKey: string;
-    expectedServer: {
+    displaySecretKey: string | null;
+    expiresAt?: Date | null;
+    expectedServer?: {
       urlOrigin: string;
       authHeaderName: string;
       authHeaderPrefix: string | null;
     };
   }): Promise<{ id: string } | null> {
+    if (!params.expectedServer) {
+      return this.prisma.gatewayMcpUserCredential.upsert({
+        where: {
+          organizationId_serverId_userId: {
+            organizationId: params.organizationId,
+            serverId: params.serverId,
+            userId: params.userId,
+          },
+        },
+        create: {
+          organizationId: params.organizationId,
+          serverId: params.serverId,
+          userId: params.userId,
+          encryptedCredential: params.encryptedCredential,
+          displaySecretKey: params.displaySecretKey,
+          expiresAt: params.expiresAt ?? null,
+        },
+        update: {
+          encryptedCredential: params.encryptedCredential,
+          displaySecretKey: params.displaySecretKey,
+          expiresAt: params.expiresAt ?? null,
+        },
+        select: { id: true },
+      });
+    }
+
+    const expectedServer = params.expectedServer;
     return this.prisma.$transaction(async (tx) => {
       const [currentServer] = await tx.$queryRaw<
         Array<{
@@ -333,11 +382,9 @@ export class GatewayMcpServerRepository {
       if (
         !currentServer ||
         currentServer.auth_type !== "API_KEY_USER" ||
-        new URL(currentServer.url).origin !== params.expectedServer.urlOrigin ||
-        currentServer.auth_header_name !==
-          params.expectedServer.authHeaderName ||
-        currentServer.auth_header_prefix !==
-          params.expectedServer.authHeaderPrefix
+        new URL(currentServer.url).origin !== expectedServer.urlOrigin ||
+        currentServer.auth_header_name !== expectedServer.authHeaderName ||
+        currentServer.auth_header_prefix !== expectedServer.authHeaderPrefix
       ) {
         return null;
       }
@@ -356,10 +403,12 @@ export class GatewayMcpServerRepository {
           userId: params.userId,
           encryptedCredential: params.encryptedCredential,
           displaySecretKey: params.displaySecretKey,
+          expiresAt: params.expiresAt ?? null,
         },
         update: {
           encryptedCredential: params.encryptedCredential,
           displaySecretKey: params.displaySecretKey,
+          expiresAt: params.expiresAt ?? null,
         },
         select: { id: true },
       });
@@ -402,6 +451,7 @@ export class GatewayMcpServerRepository {
           id: true,
           userId: true,
           displaySecretKey: true,
+          expiresAt: true,
           createdAt: true,
           updatedAt: true,
           user: {
@@ -424,7 +474,9 @@ export class GatewayMcpServerRepository {
     organizationId: string;
     serverId: string;
     userIds: readonly string[];
-  }): Promise<Array<{ id: string; userId: string }>> {
+  }): Promise<
+    Array<{ id: string; userId: string; encryptedCredential: string }>
+  > {
     if (params.userIds.length === 0) return [];
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.gatewayMcpUserCredential.findMany({
@@ -433,7 +485,7 @@ export class GatewayMcpServerRepository {
           serverId: params.serverId,
           userId: { in: [...params.userIds] },
         },
-        select: { id: true, userId: true },
+        select: { id: true, userId: true, encryptedCredential: true },
       });
       if (existing.length > 0) {
         await tx.gatewayMcpUserCredential.deleteMany({
@@ -445,7 +497,24 @@ export class GatewayMcpServerRepository {
   }
 }
 
+function parseStoredOAuthConfig(
+  raw: unknown,
+): GatewayMcpStoredOAuthConfig | null {
+  if (raw === null || raw === undefined) return null;
+  const parsed = GatewayMcpStoredOAuthConfigSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function toSafeRecord(row: GatewayMcpServerRawRecord): GatewayMcpServerRecord {
+  const oauthConfig = parseStoredOAuthConfig(row.oauthConfig);
+  let hasSharedCredential = false;
+  if (row.authType === "API_KEY_SHARED") {
+    hasSharedCredential = row.encryptedCredential !== null;
+  } else if (row.authType === "OAUTH_SHARED") {
+    hasSharedCredential =
+      row.encryptedCredential !== null && Boolean(oauthConfig?.connectedAt);
+  }
+
   return {
     id: row.id,
     organizationId: row.organizationId,
@@ -454,7 +523,8 @@ function toSafeRecord(row: GatewayMcpServerRawRecord): GatewayMcpServerRecord {
     authType: row.authType,
     authHeaderName: row.authHeaderName,
     authHeaderPrefix: row.authHeaderPrefix,
-    hasSharedCredential: row.encryptedCredential !== null,
+    oauthConfig,
+    hasSharedCredential,
     disabledCapabilities: row.disabledCapabilities,
     createdBy: row.createdBy,
     createdAt: row.createdAt,

@@ -20,6 +20,7 @@ import {
   type DecryptedMcpAuthHeader,
   GatewayMcpCredentialService,
 } from "./gatewayMcpCredentialService";
+import { GatewayMcpOAuthService } from "./gatewayMcpOAuthService";
 import {
   GatewayMcpServerRepository,
   type GatewayMcpServerWithCredentialsRecord,
@@ -114,6 +115,7 @@ export async function invalidateGatewayMcpToolsCache(
 export class GatewayMcpToolCatalogService {
   private readonly repo: GatewayMcpServerRepository;
   private readonly credentialService: GatewayMcpCredentialService;
+  private readonly oauthService: GatewayMcpOAuthService;
   private readonly customFetchFn?: typeof fetch;
 
   constructor(
@@ -123,6 +125,7 @@ export class GatewayMcpToolCatalogService {
   ) {
     this.repo = new GatewayMcpServerRepository(prisma);
     this.credentialService = new GatewayMcpCredentialService(prisma);
+    this.oauthService = new GatewayMcpOAuthService(prisma);
     this.customFetchFn = fetchFn;
   }
 
@@ -154,7 +157,9 @@ export class GatewayMcpToolCatalogService {
     }
 
     const cacheUserId =
-      server.authType === "API_KEY_USER" ? params.userId : undefined;
+      server.authType === "API_KEY_USER" || server.authType === "OAUTH_USER"
+        ? params.userId
+        : undefined;
     const authKey = buildAuthFingerprint(server);
     const cached = await this.readCache(
       params.organizationId,
@@ -192,6 +197,7 @@ export class GatewayMcpToolCatalogService {
       const tools = await this.fetchUpstreamTools(
         server.url,
         authResolution.header,
+        server.authType === "OAUTH_SHARED" || server.authType === "OAUTH_USER",
       );
       const syncedAt = new Date().toISOString();
 
@@ -304,6 +310,78 @@ export class GatewayMcpToolCatalogService {
         }
         return { status: "ready", header };
       }
+      case "OAUTH_SHARED": {
+        const token = await this.oauthService.resolveAccessToken({
+          organizationId,
+          server: {
+            id: server.id,
+            name: server.name,
+            url: server.url,
+            authType: "OAUTH_SHARED",
+            oauthConfig: server.oauthConfig,
+            encryptedCredential: server.encryptedCredential,
+          },
+          isResolvePath: false,
+        });
+        if (token.status !== "ready") {
+          return {
+            status: "missing",
+            message:
+              "Connect OAuth in Settings to load tools from this server.",
+          };
+        }
+        return {
+          status: "ready",
+          header: {
+            name: "Authorization",
+            value: `Bearer ${token.accessToken}`,
+          },
+        };
+      }
+      case "OAUTH_USER": {
+        if (!userId) {
+          return {
+            status: "missing",
+            message:
+              "Sign in with OAuth in the Connect tab to load tools from this server.",
+          };
+        }
+        const encryptedCredential = await this.repo.findUserEncryptedCredential(
+          {
+            organizationId,
+            serverId: server.id,
+            userId,
+          },
+        );
+        const token = await this.oauthService.resolveAccessToken({
+          organizationId,
+          server: {
+            id: server.id,
+            name: server.name,
+            url: server.url,
+            authType: "OAUTH_USER",
+            oauthConfig: server.oauthConfig,
+            encryptedCredential: server.encryptedCredential,
+          },
+          userId,
+          userEncryptedCredential: encryptedCredential,
+          isResolvePath: false,
+        });
+        if (token.status !== "ready") {
+          return {
+            status: "missing",
+            message:
+              "Sign in with OAuth in the Connect tab to load tools from this server.",
+          };
+        }
+        return {
+          status: "ready",
+          header: {
+            name: "Authorization",
+            value: `Bearer ${token.accessToken}`,
+          },
+        };
+      }
       default: {
         const exhaustive: never = server.authType;
         throw new Error(`Unsupported MCP auth type: ${exhaustive}`);
@@ -314,6 +392,7 @@ export class GatewayMcpToolCatalogService {
   private async fetchUpstreamTools(
     url: string,
     authHeader: DecryptedMcpAuthHeader | null,
+    isOAuth: boolean,
   ): Promise<GatewayMcpTool[]> {
     const fetchFn =
       this.customFetchFn ??
@@ -363,7 +442,9 @@ export class GatewayMcpToolCatalogService {
           authHeader
         ) {
           throw new McpToolDiscoveryError(
-            `Upstream MCP server rejected the configured API key (HTTP ${response.status})`,
+            isOAuth
+              ? `Upstream MCP server rejected the OAuth token (HTTP ${response.status}). Reconnect in Langfuse.`
+              : `Upstream MCP server rejected the configured API key (HTTP ${response.status})`,
             { isAuthError: true },
           );
         }
@@ -490,8 +571,16 @@ function buildAuthFingerprint(server: {
   authType: string;
   authHeaderName: string | null;
   authHeaderPrefix: string | null;
+  oauthConfig?: {
+    registrationMode: string;
+    clientId: string | null;
+    connectedAt: string | null;
+  } | null;
 }): string {
-  return `${server.authType}:${server.authHeaderName ?? ""}:${server.authHeaderPrefix ?? ""}`;
+  const oauthPart = server.oauthConfig
+    ? `${server.oauthConfig.registrationMode}:${server.oauthConfig.clientId ?? ""}:${server.oauthConfig.connectedAt ?? ""}`
+    : "";
+  return `${server.authType}:${server.authHeaderName ?? ""}:${server.authHeaderPrefix ?? ""}:${oauthPart}`;
 }
 
 class McpToolDiscoveryError extends Error {

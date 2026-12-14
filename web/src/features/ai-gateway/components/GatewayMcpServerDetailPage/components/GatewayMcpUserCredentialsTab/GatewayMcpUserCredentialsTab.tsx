@@ -15,6 +15,7 @@ export type GatewayMcpUserCredentialRevokeTarget = {
 };
 
 export type GatewayMcpUserCredentialsTabProps = {
+  isOAuth?: boolean;
   data: AsyncTableData<GatewayMcpUserCredentialRow[]>;
   search: { value: string; onChange: (value: string) => void };
   pagination: PaginationBarProps;
@@ -35,7 +36,7 @@ const userColumn = createUserTableColumn<GatewayMcpUserCredentialRow>({
   enableResizing: false,
 });
 
-const credentialColumn = createTextTableColumn<
+const apiKeyCredentialColumn = createTextTableColumn<
   GatewayMcpUserCredentialRow,
   string | null
 >({
@@ -50,6 +51,24 @@ const credentialColumn = createTextTableColumn<
   mapValue: (displaySecretKey) => `API key ${displaySecretKey ?? "..."}`,
 });
 
+const oauthCredentialColumn = createTextTableColumn<
+  GatewayMcpUserCredentialRow,
+  Date | null
+>({
+  accessorFn: (row) => row.expiresAt,
+  id: "credential",
+  header: "Credential",
+  size: 240,
+  minSize: 160,
+  enableResizing: false,
+  mapValue: (expiresAt) => {
+    if (!expiresAt || Number.isNaN(expiresAt.getTime())) {
+      return "OAuth connected";
+    }
+    return `OAuth · Expires ${expiresAt.toLocaleString()}`;
+  },
+});
+
 const addedColumn = createDateTableColumn<GatewayMcpUserCredentialRow>({
   accessorFn: (row) => row.createdAt,
   id: "added",
@@ -59,13 +78,17 @@ const addedColumn = createDateTableColumn<GatewayMcpUserCredentialRow>({
   enableResizing: false,
 });
 
-const STATIC_COLUMNS: LangfuseColumnDef<GatewayMcpUserCredentialRow>[] = [
+const API_KEY_STATIC_COLUMNS: LangfuseColumnDef<GatewayMcpUserCredentialRow>[] =
+  [userColumn, apiKeyCredentialColumn, addedColumn];
+
+const OAUTH_STATIC_COLUMNS: LangfuseColumnDef<GatewayMcpUserCredentialRow>[] = [
   userColumn,
-  credentialColumn,
+  oauthCredentialColumn,
   addedColumn,
 ];
 
 export function GatewayMcpUserCredentialsTab({
+  isOAuth = false,
   data,
   search,
   pagination,
@@ -76,19 +99,20 @@ export function GatewayMcpUserCredentialsTab({
   onRequestBulkRevoke,
 }: GatewayMcpUserCredentialsTabProps) {
   const isFiltered = search.value.trim().length > 0;
+  const staticColumns = isOAuth ? OAUTH_STATIC_COLUMNS : API_KEY_STATIC_COLUMNS;
 
   return (
     <div className="ph-no-capture flex min-h-0 flex-1 flex-col gap-3 p-4">
       <p className="text-muted-foreground text-xs">
-        Credentials users stored for this server (API keys). Revoking deletes
-        the stored credential; the user has to add it again before their next
-        call.
+        {isOAuth
+          ? "OAuth connections users authorized for this server. Revoking deletes the stored tokens; the user has to sign in again before their next call."
+          : "Credentials users stored for this server (API keys). Revoking deletes the stored credential; the user has to add it again before their next call."}
       </p>
 
       <TableCard
         tableName="gateway-mcp-user-credentials"
         height="fill"
-        columns={[selectColumn, ...STATIC_COLUMNS]}
+        columns={[selectColumn, ...staticColumns]}
         data={data}
         search={{ ...search, placeholder: "Search users" }}
         pagination={pagination}

@@ -418,6 +418,73 @@ describe("AI Gateway MCP servers tRPC router", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("manages OAUTH_SHARED and OAUTH_USER configs without leaking clientSecret to VIEWER reads", async () => {
+    const orgId = await createOrganization("OAuth MCP Org");
+    const owner = await createUser("OAuth Owner");
+    const viewer = await createUser("OAuth Viewer");
+    const ownerCaller = createCaller({
+      userId: owner.id,
+      organization: { id: orgId, role: Role.OWNER },
+    });
+    const viewerCaller = createCaller({
+      userId: viewer.id,
+      organization: { id: orgId, role: Role.VIEWER },
+    });
+
+    const clientSecret = "super-secret-oauth-client-secret";
+    const sharedServer = await ownerCaller.aiGateway.mcp.create({
+      orgId,
+      name: "slack-shared",
+      url: "https://1.1.1.1/mcp",
+      authType: "OAUTH_SHARED",
+      oauthRegistrationMode: "static",
+      oauthClientId: "slack-cid-1",
+      oauthClientSecret: clientSecret,
+      oauthScopes: "channels:read",
+    });
+
+    expect(sharedServer.authType).toBe("OAUTH_SHARED");
+    expect(sharedServer.hasSharedCredential).toBe(false);
+    expect(sharedServer.oauthConfig).toMatchObject({
+      registrationMode: "static",
+      clientId: "slack-cid-1",
+      hasClientSecret: true,
+      scopes: "channels:read",
+      connectedAt: null,
+    });
+    expect(JSON.stringify(sharedServer)).not.toContain(clientSecret);
+
+    const userServer = await ownerCaller.aiGateway.mcp.create({
+      orgId,
+      name: "linear-oauth",
+      url: "https://1.1.1.1/mcp",
+      authType: "OAUTH_USER",
+      oauthRegistrationMode: "automatic",
+    });
+    expect(userServer.authType).toBe("OAUTH_USER");
+    expect(userServer.oauthConfig?.registrationMode).toBe("automatic");
+
+    // VIEWER read-path secret redaction negative test: neither list nor getById exposes secrets.
+    const viewerList = await viewerCaller.aiGateway.mcp.list({ orgId });
+    expect(JSON.stringify(viewerList)).not.toContain(clientSecret);
+    expect(JSON.stringify(viewerList)).not.toContain("encryptedCredential");
+
+    const viewerDetail = await viewerCaller.aiGateway.mcp.getById({
+      orgId,
+      id: sharedServer.id,
+    });
+    expect(JSON.stringify(viewerDetail)).not.toContain(clientSecret);
+    expect(JSON.stringify(viewerDetail)).not.toContain("encryptedCredential");
+
+    // VIEWER cannot disconnect shared OAuth.
+    await expect(
+      viewerCaller.aiGateway.mcp.disconnectSharedOAuth({
+        orgId,
+        id: sharedServer.id,
+      }),
+    ).rejects.toThrow(/permission|forbidden|access/i);
+  });
 });
 
 async function expectTrpcError(

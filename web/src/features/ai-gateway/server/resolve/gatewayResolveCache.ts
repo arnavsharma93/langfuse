@@ -29,6 +29,7 @@ import { GATEWAY_VIRTUAL_MODEL_STEP_STRATEGIES } from "@/src/features/ai-gateway
 import {
   GatewayMcpAuthTypeSchema,
   GatewayMcpCapabilitySchema,
+  GatewayMcpStoredOAuthConfigSchema,
 } from "@/src/features/ai-gateway/types/gatewayMcpServer";
 
 const SET_UNLESS_INVALIDATED_LUA = `
@@ -77,6 +78,7 @@ const CachedMcpServerSchema = z.object({
   authType: GatewayMcpAuthTypeSchema,
   authHeaderName: z.string().nullable(),
   authHeaderPrefix: z.string().nullable(),
+  oauthConfig: GatewayMcpStoredOAuthConfigSchema.nullable().default(null),
   /** Still encrypted; decrypted only when resolving a request. */
   encryptedCredential: z.string().nullable(),
   disabledCapabilities: z.array(GatewayMcpCapabilitySchema),
