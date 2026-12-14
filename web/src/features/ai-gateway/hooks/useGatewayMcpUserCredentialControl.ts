@@ -13,6 +13,7 @@ export function useGatewayMcpUserCredentialControl({
   organizationId,
   server,
   oauthStatusNotice,
+  onAfterDelete,
 }: {
   organizationId: string;
   server: GatewayMcpServerRow | null;
@@ -20,6 +21,7 @@ export function useGatewayMcpUserCredentialControl({
     type: "success" | "error";
     message: string;
   } | null;
+  onAfterDelete?: () => void;
 }): GatewayMcpUserCredentialControl | undefined {
   const invalidateMcpServers = useInvalidateGatewayMcpServers(organizationId);
   const setMutation = api.aiGateway.mcp.setUserCredential.useMutation({
@@ -45,6 +47,7 @@ export function useGatewayMcpUserCredentialControl({
         id: server.id,
       });
       await invalidateMcpServers({ updatedServerId: server.id });
+      onAfterDelete?.();
     } catch (error) {
       reportNonTrpcError(error, "ai-gateway-mcp-credentials");
       throw error;
@@ -71,7 +74,9 @@ export function useGatewayMcpUserCredentialControl({
           ? oauthStatusNotice.message
           : null),
       successMessage:
-        !deleteError && oauthStatusNotice?.type === "success"
+        !deleteError &&
+        server.hasUserCredential &&
+        oauthStatusNotice?.type === "success"
           ? oauthStatusNotice.message
           : null,
       onDelete: handleDelete,

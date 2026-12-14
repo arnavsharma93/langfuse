@@ -397,6 +397,20 @@ export class GatewayMcpServerService {
       }
     }
 
+    if (authConfig.clearUserCredentials && existing.authType === "OAUTH_USER") {
+      const userCredentialsToRevoke =
+        await this.repo.listAllUserEncryptedCredentials({
+          organizationId: params.organizationId,
+          serverId: existing.id,
+        });
+      await this.oauthService.revokeEncryptedUserTokensBestEffort({
+        server: existing,
+        encryptedCredentials: userCredentialsToRevoke.map(
+          (row) => row.encryptedCredential,
+        ),
+      });
+    }
+
     let updated: GatewayMcpServerRecord;
     try {
       updated = await this.repo.update({
@@ -472,6 +486,18 @@ export class GatewayMcpServerService {
           token: secrets.token,
         });
       }
+    } else if (existing.authType === "OAUTH_USER" && existing.oauthConfig) {
+      const userCredentialsToRevoke =
+        await this.repo.listAllUserEncryptedCredentials({
+          organizationId: params.organizationId,
+          serverId: existing.id,
+        });
+      await this.oauthService.revokeEncryptedUserTokensBestEffort({
+        server: existing,
+        encryptedCredentials: userCredentialsToRevoke.map(
+          (row) => row.encryptedCredential,
+        ),
+      });
     }
 
     await this.repo.delete({

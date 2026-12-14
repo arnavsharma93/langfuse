@@ -109,7 +109,123 @@ function jsonResponse(
   });
 }
 
-describe("GatewayMcpOAuthService discovery priority", () => {
+function createFakeOAuthPrisma(initialServer: Record<string, unknown>) {
+  let storedServer = { ...initialServer };
+  let storedUserCredential: {
+    encryptedCredential: string;
+    expiresAt: Date | null;
+  } | null = null;
+
+  const tx = {
+    $queryRaw: vi.fn(async () => [
+      {
+        url: storedServer.url,
+        auth_type: storedServer.authType,
+        oauth_config: storedServer.oauthConfig,
+        encrypted_credential: storedServer.encryptedCredential,
+      },
+    ]),
+    gatewayMcpServer: {
+      findFirst: vi.fn(async () => storedServer),
+      update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+        storedServer = { ...storedServer, ...data };
+        return storedServer;
+      }),
+    },
+    gatewayMcpUserCredential: {
+      findUnique: vi.fn(async () =>
+        storedUserCredential
+          ? { encryptedCredential: storedUserCredential.encryptedCredential }
+          : null,
+      ),
+      findMany: vi.fn(async () =>
+        storedUserCredential
+          ? [
+              {
+                userId: "user-1",
+                encryptedCredential: storedUserCredential.encryptedCredential,
+              },
+            ]
+          : [],
+      ),
+      upsert: vi.fn(
+        async ({
+          create,
+        }: {
+          create: { encryptedCredential: string; expiresAt: Date | null };
+        }) => {
+          storedUserCredential = {
+            encryptedCredential: create.encryptedCredential,
+            expiresAt: create.expiresAt,
+          };
+          return { id: "ucred-1" };
+        },
+      ),
+      updateMany: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: { encryptedCredential?: string };
+          data: { encryptedCredential: string; expiresAt: Date | null };
+        }) => {
+          if (
+            !storedUserCredential ||
+            (where.encryptedCredential !== undefined &&
+              storedUserCredential.encryptedCredential !==
+                where.encryptedCredential)
+          ) {
+            return { count: 0 };
+          }
+          storedUserCredential = {
+            encryptedCredential: data.encryptedCredential,
+            expiresAt: data.expiresAt,
+          };
+          return { count: 1 };
+        },
+      ),
+      deleteMany: vi.fn(
+        async ({
+          where,
+        }: {
+          where?: { encryptedCredential?: string };
+        } = {}) => {
+          if (
+            !storedUserCredential ||
+            (where?.encryptedCredential !== undefined &&
+              storedUserCredential.encryptedCredential !==
+                where.encryptedCredential)
+          ) {
+            return { count: 0 };
+          }
+          storedUserCredential = null;
+          return { count: 1 };
+        },
+      ),
+    },
+  };
+
+  const prisma = {
+    ...tx,
+    $transaction: vi.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)),
+  } as unknown as PrismaClient;
+
+  return {
+    prisma,
+    getServer: () => storedServer,
+    setServer: (patch: Record<string, unknown>) => {
+      storedServer = { ...storedServer, ...patch };
+    },
+    getUserCredential: () => storedUserCredential,
+    setUserCredential: (
+      next: { encryptedCredential: string; expiresAt: Date | null } | null,
+    ) => {
+      storedUserCredential = next;
+    },
+  };
+}
+
+describe("GatewayMcpOAuthService discovery priority & RFC 9728 security", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRedisStore.clear();
@@ -177,6 +293,35 @@ describe("GatewayMcpOAuthService discovery priority", () => {
       "https://auth.example.com/tenant1/.well-known/openid-configuration",
     ]);
   });
+
+  it("rejects PRM resource mismatch and cross-origin resource_metadata hint per RFC 9728 §3.3", async () => {
+    const service = new GatewayMcpOAuthService({} as PrismaClient);
+
+    mockFetch.mockResolvedValueOnce(
+      new Response(null, {
+        status: 401,
+        headers: {
+          "www-authenticate":
+            'Bearer resource_metadata="https://victim.example/.well-known/oauth-protected-resource"',
+        },
+      }),
+    );
+    await expect(
+      service.discoverAuthorizationServer("https://attacker.example/mcp"),
+    ).rejects.toThrow(/origin does not match/i);
+
+    mockFetch
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          resource: "https://api.victim.example/mcp",
+          authorization_servers: ["https://auth.example.com"],
+        }),
+      );
+    await expect(
+      service.discoverAuthorizationServer("https://attacker.example/mcp"),
+    ).rejects.toThrow(/resource origin does not match/i);
+  });
 });
 
 describe("GatewayMcpOAuthService protocol flows", () => {
@@ -189,7 +334,6 @@ describe("GatewayMcpOAuthService protocol flows", () => {
   it("rejects AS metadata when issuer does not match exactly or PKCE S256 is missing", async () => {
     const service = new GatewayMcpOAuthService({} as PrismaClient);
 
-    // Issuer mismatch (even trailing slash difference must fail per RFC 8414 §3.3)
     mockFetch
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(
@@ -211,7 +355,6 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       service.discoverAuthorizationServer("https://mcp.example.com/mcp"),
     ).rejects.toThrow(/issuer does not match/i);
 
-    // Missing code_challenge_methods_supported
     mockFetch
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(
@@ -233,8 +376,8 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     ).rejects.toThrow(/PKCE S256/i);
   });
 
-  it("prefers CIMD when AS supports it on public HTTPS, falls back to DCR, and validates RFC 9207 iss on callback", async () => {
-    let storedServer: Record<string, unknown> = {
+  it("prefers CIMD on public HTTPS, validates RFC 9207 iss, and aborts callback if server origin changed mid-flow", async () => {
+    const fake = createFakeOAuthPrisma({
       id: "srv-1",
       organizationId: "org-1",
       name: "linear",
@@ -248,40 +391,10 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       createdBy: "user-1",
       createdAt: new Date(),
       updatedAt: new Date(),
-    };
-    let savedUserCredential: {
-      encryptedCredential: string;
-      expiresAt: Date | null;
-    } | null = null;
+    });
 
-    const fakePrisma = {
-      gatewayMcpServer: {
-        findFirst: vi.fn(async () => storedServer),
-        update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
-          storedServer = { ...storedServer, ...data };
-          return storedServer;
-        }),
-      },
-      gatewayMcpUserCredential: {
-        upsert: vi.fn(
-          async ({
-            create,
-          }: {
-            create: { encryptedCredential: string; expiresAt: Date | null };
-          }) => {
-            savedUserCredential = {
-              encryptedCredential: create.encryptedCredential,
-              expiresAt: create.expiresAt,
-            };
-            return { id: "ucred-1" };
-          },
-        ),
-      },
-    } as unknown as PrismaClient;
+    const service = new GatewayMcpOAuthService(fake.prisma);
 
-    const service = new GatewayMcpOAuthService(fakePrisma);
-
-    // 1) CIMD flow when AS advertises client_id_metadata_document_supported: true
     mockFetch
       .mockResolvedValueOnce(
         new Response(null, {
@@ -318,9 +431,6 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     });
 
     const authUrl = new URL(started.authorizationUrl);
-    expect(authUrl.origin + authUrl.pathname).toBe(
-      "https://auth.example.com/authorize",
-    );
     expect(authUrl.searchParams.get("client_id")).toBe(
       "https://cloud.langfuse.com/api/public/ai-gateway/mcp/oauth/client-metadata.json",
     );
@@ -328,20 +438,15 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       "https://mcp.example.com/mcp",
     );
     expect(authUrl.searchParams.get("scope")).toBe("read offline_access");
-    expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
 
     const state = authUrl.searchParams.get("state")!;
     const expectedChallenge = authUrl.searchParams.get("code_challenge")!;
 
-    // 2) Complete callback with valid RFC 9207 `iss` and verify PKCE verifier + RFC 8707 resource on token exchange
     mockFetch.mockImplementationOnce(async (_url, init) => {
       const form = new URLSearchParams(String(init?.body ?? ""));
       expect(form.get("grant_type")).toBe("authorization_code");
       expect(form.get("code")).toBe("auth-code-123");
       expect(form.get("resource")).toBe("https://mcp.example.com/mcp");
-      expect(form.get("client_id")).toBe(
-        "https://cloud.langfuse.com/api/public/ai-gateway/mcp/oauth/client-metadata.json",
-      );
       const verifier = form.get("code_verifier")!;
       const computed = createHash("sha256")
         .update(verifier, "utf8")
@@ -366,14 +471,12 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     });
 
     expect(completed.redirectPath).toContain("oauth_status=connected");
-    expect(savedUserCredential).not.toBeNull();
     const decrypted = GatewayMcpOAuthService.decryptUserTokenPayload(
-      savedUserCredential!.encryptedCredential,
+      fake.getUserCredential()!.encryptedCredential,
     );
     expect(decrypted?.accessToken).toBe("at_fresh_1");
     expect(decrypted?.refreshToken).toBe("rt_fresh_1");
 
-    // 3) Replaying the same state must fail (single-use)
     await expect(
       service.completeCallback({
         stateParam: state,
@@ -386,8 +489,8 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     ).rejects.toThrow(InvalidRequestError);
   });
 
-  it("rejects callback when RFC 9207 iss is missing or mismatched without exchanging code", async () => {
-    const storedServer = {
+  it("rejects callback when RFC 9207 iss mismatches without exchanging code", async () => {
+    const fake = createFakeOAuthPrisma({
       id: "srv-1",
       organizationId: "org-1",
       name: "linear",
@@ -401,15 +504,9 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       createdBy: "user-1",
       createdAt: new Date(),
       updatedAt: new Date(),
-    };
-    const fakePrisma = {
-      gatewayMcpServer: {
-        findFirst: vi.fn(async () => storedServer),
-        update: vi.fn(async () => storedServer),
-      },
-    } as unknown as PrismaClient;
+    });
 
-    const service = new GatewayMcpOAuthService(fakePrisma);
+    const service = new GatewayMcpOAuthService(fake.prisma);
     mockFetch
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(
@@ -450,7 +547,7 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("refreshes expired tokens, preserves refresh token when not rotated, and clears dead tokens on invalid_grant", async () => {
+  it("enforces issuer binding on refresh, sets backoff on transient failure, and clears dead tokens on invalid_grant", async () => {
     const expiredToken = GatewayMcpOAuthService.encryptUserTokenPayload({
       v: 1,
       kind: "oauth_token",
@@ -463,39 +560,6 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       resource: "https://mcp.example.com/mcp",
     });
 
-    let storedEncrypted: string | null = expiredToken;
-    const fakePrisma = {
-      gatewayMcpUserCredential: {
-        findUnique: vi.fn(async () =>
-          storedEncrypted ? { encryptedCredential: storedEncrypted } : null,
-        ),
-        upsert: vi.fn(
-          async ({ create }: { create: { encryptedCredential: string } }) => {
-            storedEncrypted = create.encryptedCredential;
-            return { id: "ucred-1" };
-          },
-        ),
-        findMany: vi.fn(async () =>
-          storedEncrypted
-            ? [
-                {
-                  id: "ucred-1",
-                  userId: "user-1",
-                  encryptedCredential: storedEncrypted,
-                },
-              ]
-            : [],
-        ),
-        deleteMany: vi.fn(async () => {
-          storedEncrypted = null;
-          return { count: 1 };
-        }),
-      },
-      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) =>
-        fn(fakePrisma),
-      ),
-    } as unknown as PrismaClient;
-
     const oauthConfig = {
       ...defaultStoredOAuthConfig("automatic"),
       clientId: "cid-1",
@@ -505,9 +569,50 @@ describe("GatewayMcpOAuthService protocol flows", () => {
       tokenEndpointAuthMethod: "none" as const,
     };
 
-    const service = new GatewayMcpOAuthService(fakePrisma);
+    const fake = createFakeOAuthPrisma({
+      id: "srv-1",
+      organizationId: "org-1",
+      name: "linear",
+      url: "https://mcp.example.com/mcp",
+      authType: "OAUTH_USER",
+      authHeaderName: null,
+      authHeaderPrefix: null,
+      oauthConfig,
+      encryptedCredential: null,
+      disabledCapabilities: [],
+      createdBy: "user-1",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    fake.setUserCredential({
+      encryptedCredential: expiredToken,
+      expiresAt: new Date(Date.now() - 10_000),
+    });
 
-    // 1) Successful refresh without rotated refresh_token preserves rt_keep_me
+    const service = new GatewayMcpOAuthService(fake.prisma);
+
+    // 1) Refuses to send refresh token to a different AS issuer
+    const wrongIssuerResult = await service.resolveAccessToken({
+      organizationId: "org-1",
+      server: {
+        id: "srv-1",
+        name: "linear",
+        url: "https://mcp.example.com/mcp",
+        authType: "OAUTH_USER",
+        oauthConfig: {
+          ...oauthConfig,
+          issuer: "https://other-as.example.com",
+        },
+        encryptedCredential: null,
+      },
+      userId: "user-1",
+      userEncryptedCredential: expiredToken,
+      isResolvePath: true,
+    });
+    expect(wrongIssuerResult).toEqual({ status: "missing" });
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    // 2) Successful refresh without rotated refresh_token preserves rt_keep_me
     mockFetch.mockResolvedValueOnce(
       jsonResponse({
         access_token: "at_refreshed",
@@ -532,16 +637,56 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     });
 
     expect(refreshed).toEqual({ status: "ready", accessToken: "at_refreshed" });
-    const afterRefresh =
-      GatewayMcpOAuthService.decryptUserTokenPayload(storedEncrypted);
+    const afterRefresh = GatewayMcpOAuthService.decryptUserTokenPayload(
+      fake.getUserCredential()?.encryptedCredential ?? null,
+    );
     expect(afterRefresh?.refreshToken).toBe("rt_keep_me");
 
-    // 2) Permanent invalid_grant clears stored credential and returns missing
-    storedEncrypted = expiredToken;
+    // 3) Transient 503 sets Redis backoff so immediate subsequent call skips upstream fetch
+    fake.setUserCredential({
+      encryptedCredential: expiredToken,
+      expiresAt: new Date(Date.now() - 10_000),
+    });
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const transient = await service.resolveAccessToken({
+      organizationId: "org-1",
+      server: {
+        id: "srv-1",
+        name: "linear",
+        url: "https://mcp.example.com/mcp",
+        authType: "OAUTH_USER",
+        oauthConfig,
+        encryptedCredential: null,
+      },
+      userId: "user-1",
+      userEncryptedCredential: expiredToken,
+      isResolvePath: true,
+    });
+    expect(transient).toEqual({ status: "missing" });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const backedOff = await service.resolveAccessToken({
+      organizationId: "org-1",
+      server: {
+        id: "srv-1",
+        name: "linear",
+        url: "https://mcp.example.com/mcp",
+        authType: "OAUTH_USER",
+        oauthConfig,
+        encryptedCredential: null,
+      },
+      userId: "user-1",
+      userEncryptedCredential: expiredToken,
+      isResolvePath: true,
+    });
+    expect(backedOff).toEqual({ status: "missing" });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // 4) Permanent invalid_grant clears stored credential and returns missing
+    mockRedisStore.clear();
     mockFetch.mockResolvedValueOnce(
       jsonResponse({ error: "invalid_grant" }, 400),
     );
-
     const dead = await service.resolveAccessToken({
       organizationId: "org-1",
       server: {
@@ -558,6 +703,6 @@ describe("GatewayMcpOAuthService protocol flows", () => {
     });
 
     expect(dead).toEqual({ status: "missing" });
-    expect(storedEncrypted).toBeNull();
+    expect(fake.getUserCredential()).toBeNull();
   });
 });

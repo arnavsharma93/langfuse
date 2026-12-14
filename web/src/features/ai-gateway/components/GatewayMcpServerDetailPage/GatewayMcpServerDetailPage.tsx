@@ -153,11 +153,30 @@ export function GatewayMcpServerDetailPage() {
     router.query.oauth_error,
   );
 
+  const clearOAuthQueryParams = (tab: GatewayMcpDetailTab) => {
+    if (
+      !organizationId ||
+      !serverId ||
+      (router.query.oauth_status === undefined &&
+        router.query.oauth_error === undefined)
+    ) {
+      return;
+    }
+    router
+      .replace(
+        buildGatewayMcpServerPath(organizationId, serverId, { tab }),
+        undefined,
+        { shallow: true },
+      )
+      .catch(() => {});
+  };
+
   const userCredentialControl = useGatewayMcpUserCredentialControl({
     organizationId: organizationId ?? "",
     server: serverQuery.data?.server ?? null,
     oauthStatusNotice:
       activeTab === GATEWAY_MCP_DETAIL_TABS.connect ? oauthStatusNotice : null,
+    onAfterDelete: () => clearOAuthQueryParams(GATEWAY_MCP_DETAIL_TABS.connect),
   });
 
   if (
@@ -352,6 +371,7 @@ export function GatewayMcpServerDetailPage() {
         id: server.id,
       });
       await invalidateMcpServers({ updatedServerId: server.id });
+      clearOAuthQueryParams(GATEWAY_MCP_DETAIL_TABS.settings);
     } catch (error) {
       reportNonTrpcError(error, "ai-gateway-mcp-servers");
     }
@@ -383,9 +403,13 @@ export function GatewayMcpServerDetailPage() {
           "Could not disconnect OAuth.",
       }
     : null;
-  const settingsOAuthNotice =
-    sharedOAuthError ??
-    (activeTab === GATEWAY_MCP_DETAIL_TABS.settings ? oauthStatusNotice : null);
+  const matchedSettingsNotice =
+    activeTab === GATEWAY_MCP_DETAIL_TABS.settings &&
+    oauthStatusNotice &&
+    (oauthStatusNotice.type === "error" || server.hasSharedCredential)
+      ? oauthStatusNotice
+      : null;
+  const settingsOAuthNotice = sharedOAuthError ?? matchedSettingsNotice;
 
   return (
     <Page

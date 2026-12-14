@@ -72,8 +72,17 @@ export default async function handler(
     });
 
     const callbackUrl = new URL(GatewayMcpOAuthService.getCallbackUrl());
+    const cookiePayload = Buffer.from(
+      JSON.stringify({
+        nonce: browserNonce,
+        orgId,
+        serverId,
+        tab: returnTab,
+      }),
+      "utf8",
+    ).toString("base64url");
     const cookieParts = [
-      `${GATEWAY_MCP_OAUTH_COOKIE_NAME}=${encodeURIComponent(browserNonce)}`,
+      `${GATEWAY_MCP_OAUTH_COOKIE_NAME}=${cookiePayload}`,
       "HttpOnly",
       "SameSite=Lax",
       `Path=${callbackUrl.pathname}`,

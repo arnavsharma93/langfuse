@@ -257,25 +257,10 @@ export class GatewayMcpCredentialService {
       userIds: [userId],
     });
 
-    if (server.authType === "OAUTH_USER" && server.oauthConfig) {
-      const serverSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-        server.encryptedCredential,
-      );
-      await Promise.all(
-        deletedRows.map(async (row) => {
-          const token = GatewayMcpOAuthService.decryptUserTokenPayload(
-            row.encryptedCredential,
-          );
-          if (token && server.oauthConfig) {
-            await this.oauthService.revokeTokenBestEffort({
-              oauthConfig: server.oauthConfig,
-              clientSecret: serverSecrets?.clientSecret ?? null,
-              token,
-            });
-          }
-        }),
-      );
-    }
+    await this.oauthService.revokeEncryptedUserTokensBestEffort({
+      server,
+      encryptedCredentials: deletedRows.map((row) => row.encryptedCredential),
+    });
 
     await Promise.all([
       invalidateGatewayMcpUserCredentialCache(
@@ -375,25 +360,10 @@ export class GatewayMcpCredentialService {
       userIds: uniqueUserIds,
     });
 
-    if (server.authType === "OAUTH_USER" && server.oauthConfig) {
-      const serverSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-        server.encryptedCredential,
-      );
-      await Promise.all(
-        deletedRows.map(async (row) => {
-          const token = GatewayMcpOAuthService.decryptUserTokenPayload(
-            row.encryptedCredential,
-          );
-          if (token && server.oauthConfig) {
-            await this.oauthService.revokeTokenBestEffort({
-              oauthConfig: server.oauthConfig,
-              clientSecret: serverSecrets?.clientSecret ?? null,
-              token,
-            });
-          }
-        }),
-      );
-    }
+    await this.oauthService.revokeEncryptedUserTokensBestEffort({
+      server,
+      encryptedCredentials: deletedRows.map((row) => row.encryptedCredential),
+    });
 
     await Promise.all([
       invalidateGatewayMcpUserCredentialCache(
