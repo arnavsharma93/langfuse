@@ -58,8 +58,12 @@ type ResolvedAuthWriteConfig = {
   authType: GatewayMcpAuthType;
   authHeaderName: string | null;
   authHeaderPrefix: string | null;
-  oauthConfig: GatewayMcpStoredOAuthConfig | null;
-  encryptedCredential: string | null | undefined;
+  oauthConfig?: GatewayMcpStoredOAuthConfig | null;
+  oauthConfigPatch?: Partial<GatewayMcpStoredOAuthConfig>;
+  encryptedCredential?: string | null;
+  transformEncryptedCredential?: (
+    currentEncryptedCredential: string | null,
+  ) => string | null;
   clearUserCredentials: boolean;
   revokeSharedOAuthToken: boolean;
   authChanged: boolean;
@@ -380,40 +384,12 @@ export class GatewayMcpServerService {
       }
     }
 
-    if (
-      authConfig.revokeSharedOAuthToken &&
-      existing.authType === "OAUTH_SHARED" &&
-      existing.oauthConfig
-    ) {
-      const existingSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-        existing.encryptedCredential,
-      );
-      if (existingSecrets?.token) {
-        await this.oauthService.revokeTokenBestEffort({
-          oauthConfig: existing.oauthConfig,
-          clientSecret: existingSecrets.clientSecret ?? null,
-          token: existingSecrets.token,
-        });
-      }
-    }
-
-    if (authConfig.clearUserCredentials && existing.authType === "OAUTH_USER") {
-      const userCredentialsToRevoke =
-        await this.repo.listAllUserEncryptedCredentials({
-          organizationId: params.organizationId,
-          serverId: existing.id,
-        });
-      await this.oauthService.revokeEncryptedUserTokensBestEffort({
-        server: existing,
-        encryptedCredentials: userCredentialsToRevoke.map(
-          (row) => row.encryptedCredential,
-        ),
-      });
-    }
-
     let updated: GatewayMcpServerRecord;
+    let removedOAuth: Awaited<
+      ReturnType<GatewayMcpServerRepository["update"]>
+    >["removedOAuth"];
     try {
-      updated = await this.repo.update({
+      const result = await this.repo.update({
         organizationId: params.organizationId,
         id: params.id,
         name: normalizedName,
@@ -422,10 +398,16 @@ export class GatewayMcpServerService {
         authHeaderName: authConfig.authHeaderName,
         authHeaderPrefix: authConfig.authHeaderPrefix,
         oauthConfig: authConfig.oauthConfig,
+        oauthConfigPatch: authConfig.oauthConfigPatch,
         encryptedCredential: authConfig.encryptedCredential,
+        transformEncryptedCredential: authConfig.transformEncryptedCredential,
         disabledCapabilities,
         clearUserCredentials: authConfig.clearUserCredentials,
+        captureRemovedOAuth:
+          authConfig.revokeSharedOAuthToken || authConfig.clearUserCredentials,
       });
+      updated = result.server;
+      removedOAuth = result.removedOAuth;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new LangfuseConflictError(DUPLICATE_NAME_MESSAGE);
@@ -448,6 +430,12 @@ export class GatewayMcpServerService {
       action: "update",
       before: toAuditPayload(existing),
       after: toAuditPayload(updated),
+    });
+
+    this.oauthService.scheduleRemovedOAuthRevocation({
+      removedOAuth,
+      revokeSharedToken: authConfig.revokeSharedOAuthToken,
+      revokeUserTokens: authConfig.clearUserCredentials,
     });
 
     const userCredentialHints =
@@ -475,32 +463,7 @@ export class GatewayMcpServerService {
       throw new LangfuseNotFoundError("MCP server not found");
     }
 
-    if (existing.authType === "OAUTH_SHARED" && existing.oauthConfig) {
-      const secrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-        existing.encryptedCredential,
-      );
-      if (secrets?.token) {
-        await this.oauthService.revokeTokenBestEffort({
-          oauthConfig: existing.oauthConfig,
-          clientSecret: secrets.clientSecret ?? null,
-          token: secrets.token,
-        });
-      }
-    } else if (existing.authType === "OAUTH_USER" && existing.oauthConfig) {
-      const userCredentialsToRevoke =
-        await this.repo.listAllUserEncryptedCredentials({
-          organizationId: params.organizationId,
-          serverId: existing.id,
-        });
-      await this.oauthService.revokeEncryptedUserTokensBestEffort({
-        server: existing,
-        encryptedCredentials: userCredentialsToRevoke.map(
-          (row) => row.encryptedCredential,
-        ),
-      });
-    }
-
-    await this.repo.delete({
+    const { removedOAuth } = await this.repo.delete({
       organizationId: params.organizationId,
       id: params.id,
     });
@@ -516,6 +479,12 @@ export class GatewayMcpServerService {
       resourceId: existing.id,
       action: "delete",
       before: toAuditPayload(existing),
+    });
+
+    this.oauthService.scheduleRemovedOAuthRevocation({
+      removedOAuth,
+      revokeSharedToken: true,
+      revokeUserTokens: true,
     });
 
     return { id: existing.id };
@@ -803,38 +772,11 @@ export class GatewayMcpServerService {
             isModeChanged ||
             isClientIdChanged ||
             params.isUrlOriginChanged;
-          const preservedToken =
-            nextAuthType === "OAUTH_SHARED" && !mustResetTokens
-              ? (existingSecrets?.token ?? null)
-              : null;
 
-          const nextOAuthConfig: GatewayMcpStoredOAuthConfig = mustResetTokens
-            ? {
-                ...defaultStoredOAuthConfig("static"),
-                clientId: nextClientId,
-                hasClientSecret: Boolean(nextClientSecret),
-                scopes: nextScopes,
-              }
-            : {
-                ...(existingOAuth ?? defaultStoredOAuthConfig("static")),
-                registrationMode: "static",
-                clientId: nextClientId,
-                hasClientSecret: Boolean(nextClientSecret),
-                scopes: nextScopes,
-              };
-
-          return {
+          const baseResult = {
             authType: nextAuthType,
             authHeaderName: null,
             authHeaderPrefix: null,
-            oauthConfig: nextOAuthConfig,
-            encryptedCredential:
-              GatewayMcpOAuthService.encryptServerSecretPayload({
-                v: 1,
-                kind: "oauth_server",
-                clientSecret: nextClientSecret,
-                token: preservedToken,
-              }),
             clearUserCredentials:
               wasUserScoped &&
               (params.existing.authType !== "OAUTH_USER" || mustResetTokens),
@@ -847,42 +789,74 @@ export class GatewayMcpServerService {
               nextScopes !== (existingOAuth?.scopes ?? null) ||
               params.isUrlOriginChanged,
           };
+
+          if (mustResetTokens) {
+            return {
+              ...baseResult,
+              oauthConfig: {
+                ...defaultStoredOAuthConfig("static"),
+                clientId: nextClientId,
+                hasClientSecret: Boolean(nextClientSecret),
+                scopes: nextScopes,
+              },
+              encryptedCredential:
+                GatewayMcpOAuthService.encryptServerSecretPayload({
+                  v: 1,
+                  kind: "oauth_server",
+                  clientSecret: nextClientSecret,
+                  token: null,
+                }),
+            };
+          }
+
+          if (providedSecret !== undefined) {
+            return {
+              ...baseResult,
+              oauthConfigPatch: {
+                registrationMode: "static",
+                clientId: nextClientId,
+                hasClientSecret: true,
+                scopes: nextScopes,
+              },
+              transformEncryptedCredential: (currentEncryptedCredential) => {
+                const currentSecrets =
+                  GatewayMcpOAuthService.decryptServerSecretPayload(
+                    currentEncryptedCredential,
+                  );
+                return GatewayMcpOAuthService.encryptServerSecretPayload({
+                  v: 1,
+                  kind: "oauth_server",
+                  clientSecret: providedSecret,
+                  token:
+                    nextAuthType === "OAUTH_SHARED"
+                      ? (currentSecrets?.token ?? null)
+                      : null,
+                });
+              },
+            };
+          }
+
+          // Neither resetting tokens nor rotating clientSecret: leave encryptedCredential
+          // untouched so concurrent OAuth token refresh compare-and-swap succeeds, and
+          // patch only static config fields inside the FOR UPDATE transaction.
+          return {
+            ...baseResult,
+            oauthConfigPatch: {
+              registrationMode: "static",
+              clientId: nextClientId,
+              scopes: nextScopes,
+            },
+          };
         }
 
         // Automatic mode (CIMD -> DCR fallback)
         const mustResetTokens =
           isAuthTypeChanged || isModeChanged || params.isUrlOriginChanged;
-        const preservedToken =
-          nextAuthType === "OAUTH_SHARED" && !mustResetTokens
-            ? (existingSecrets?.token ?? null)
-            : null;
-        const preservedDcrSecret = !mustResetTokens
-          ? (existingSecrets?.clientSecret ?? null)
-          : null;
 
-        const nextOAuthConfig: GatewayMcpStoredOAuthConfig = mustResetTokens
-          ? {
-              ...defaultStoredOAuthConfig("automatic"),
-              scopes: nextScopes,
-            }
-          : {
-              ...(existingOAuth ?? defaultStoredOAuthConfig("automatic")),
-              registrationMode: "automatic",
-              scopes: nextScopes,
-            };
-
-        return {
+        const automaticBase = {
           authType: nextAuthType,
           authHeaderName: null,
           authHeaderPrefix: null,
-          oauthConfig: nextOAuthConfig,
-          encryptedCredential:
-            GatewayMcpOAuthService.encryptServerSecretPayload({
-              v: 1,
-              kind: "oauth_server",
-              clientSecret: preservedDcrSecret,
-              token: preservedToken,
-            }),
           clearUserCredentials:
             wasUserScoped &&
             (params.existing.authType !== "OAUTH_USER" || mustResetTokens),
@@ -892,6 +866,27 @@ export class GatewayMcpServerService {
             isModeChanged ||
             nextScopes !== (existingOAuth?.scopes ?? null) ||
             params.isUrlOriginChanged,
+        };
+
+        if (mustResetTokens) {
+          return {
+            ...automaticBase,
+            oauthConfig: {
+              ...defaultStoredOAuthConfig("automatic"),
+              scopes: nextScopes,
+            },
+            encryptedCredential: null,
+          };
+        }
+
+        // Keep encryptedCredential untouched and patch only mode/scopes under FOR UPDATE
+        // so concurrent token refreshes and automatic CIMD/DCR registrations are preserved.
+        return {
+          ...automaticBase,
+          oauthConfigPatch: {
+            registrationMode: "automatic",
+            scopes: nextScopes,
+          },
         };
       }
       default: {

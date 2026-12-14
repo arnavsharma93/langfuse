@@ -38,6 +38,7 @@ import { getProductBaseUrl } from "@/src/utils/base-url";
 import {
   GatewayMcpServerRepository,
   type GatewayMcpServerWithCredentialsRecord,
+  type RemovedOAuthCredentialsSnapshot,
 } from "./gatewayMcpServerRepository";
 import { invalidateGatewayMcpToolsCache } from "./gatewayMcpToolCatalogService";
 
@@ -838,41 +839,30 @@ export class GatewayMcpOAuthService {
       );
     }
 
-    const serverSecrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-      server.encryptedCredential,
-    );
-    if (serverSecrets?.token && server.oauthConfig) {
-      await this.revokeTokenBestEffort({
-        oauthConfig: server.oauthConfig,
-        clientSecret: serverSecrets.clientSecret ?? null,
-        token: serverSecrets.token,
-      });
-    }
-
     // Preserve client credentials & discovered metadata so admins can reconnect
-    // without re-entering their OAuth client configuration.
-    const nextEncryptedCredential =
-      GatewayMcpOAuthService.encryptServerSecretPayload({
-        v: 1,
-        kind: "oauth_server",
-        clientSecret: serverSecrets?.clientSecret ?? null,
-        token: null,
-      });
-    const nextOAuthConfig: GatewayMcpStoredOAuthConfig | null =
-      server.oauthConfig
-        ? {
-            ...server.oauthConfig,
-            connectedAt: null,
-            tokenExpiresAt: null,
-            grantedScopes: null,
-          }
-        : null;
-
-    await this.repo.update({
+    // without re-entering their OAuth client configuration. Lock the row FOR UPDATE
+    // so concurrent secret rotations or token refreshes are not overwritten.
+    const { removedOAuth } = await this.repo.update({
       organizationId: params.organizationId,
       id: server.id,
-      oauthConfig: nextOAuthConfig,
-      encryptedCredential: nextEncryptedCredential,
+      oauthConfigPatch: {
+        connectedAt: null,
+        tokenExpiresAt: null,
+        grantedScopes: null,
+      },
+      transformEncryptedCredential: (currentEncryptedCredential) => {
+        const currentSecrets =
+          GatewayMcpOAuthService.decryptServerSecretPayload(
+            currentEncryptedCredential,
+          );
+        return GatewayMcpOAuthService.encryptServerSecretPayload({
+          v: 1,
+          kind: "oauth_server",
+          clientSecret: currentSecrets?.clientSecret ?? null,
+          token: null,
+        });
+      },
+      captureRemovedOAuth: true,
     });
 
     await Promise.all([
@@ -893,11 +883,75 @@ export class GatewayMcpOAuthService {
       },
     });
 
+    this.scheduleRemovedOAuthRevocation({
+      removedOAuth,
+      revokeSharedToken: true,
+      revokeUserTokens: false,
+    });
+
     return { serverId: server.id, hasSharedCredential: false };
   }
 
+  /**
+   * Schedules best-effort RFC 7009 token revocation after a DB write commits so
+   * failed saves never revoke live tokens and slow revocation endpoints never
+   * block the admin or user request path.
+   */
+  scheduleRemovedOAuthRevocation(params: {
+    removedOAuth: RemovedOAuthCredentialsSnapshot | null;
+    revokeSharedToken: boolean;
+    revokeUserTokens: boolean;
+  }): void {
+    const { removedOAuth, revokeSharedToken, revokeUserTokens } = params;
+    if (!removedOAuth?.oauthConfig) return;
+
+    const tasks: Array<Promise<void>> = [];
+    if (revokeSharedToken && removedOAuth.authType === "OAUTH_SHARED") {
+      const secrets = GatewayMcpOAuthService.decryptServerSecretPayload(
+        removedOAuth.encryptedCredential,
+      );
+      if (secrets?.token) {
+        tasks.push(
+          this.revokeTokenBestEffort({
+            oauthConfig: removedOAuth.oauthConfig,
+            clientSecret: secrets.clientSecret ?? null,
+            token: secrets.token,
+          }),
+        );
+      }
+    }
+
+    if (
+      revokeUserTokens &&
+      removedOAuth.authType === "OAUTH_USER" &&
+      removedOAuth.userEncryptedCredentials.length > 0
+    ) {
+      tasks.push(
+        this.revokeEncryptedUserTokensBestEffort({
+          server: {
+            authType: "OAUTH_USER",
+            oauthConfig: removedOAuth.oauthConfig,
+            encryptedCredential: removedOAuth.encryptedCredential,
+          },
+          encryptedCredentials: removedOAuth.userEncryptedCredentials,
+        }),
+      );
+    }
+
+    if (tasks.length === 0) return;
+
+    Promise.allSettled(tasks).catch((error) => {
+      logger.warn(
+        "Unexpected error during background MCP OAuth token revocation",
+        {
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    });
+  }
+
   /** Best-effort RFC 7009 revocation for a batch of encrypted per-user OAuth tokens. */
-  async revokeEncryptedUserTokensBestEffort(params: {
+  private async revokeEncryptedUserTokensBestEffort(params: {
     server: Pick<
       GatewayMcpServerWithCredentialsRecord,
       "authType" | "oauthConfig" | "encryptedCredential"
@@ -944,7 +998,7 @@ export class GatewayMcpOAuthService {
   }
 
   /** Best-effort RFC 7009 token revocation; never throws or blocks local cleanup. */
-  async revokeTokenBestEffort(params: {
+  private async revokeTokenBestEffort(params: {
     oauthConfig: GatewayMcpStoredOAuthConfig;
     clientSecret: string | null;
     token: GatewayMcpOAuthTokenPayload;
@@ -1114,7 +1168,7 @@ export class GatewayMcpOAuthService {
         Boolean(serverSecrets?.clientSecret),
         params.discovery.tokenEndpointAuthMethodsSupported,
       );
-      const updated = await this.repo.updateServerOAuthRegistrationIfMatches({
+      const result = await this.repo.updateServerOAuthRegistrationIfMatches({
         organizationId: params.organizationId,
         serverId: params.server.id,
         expectedAuthType: params.expectedAuthType,
@@ -1132,7 +1186,7 @@ export class GatewayMcpOAuthService {
             params.discovery.authorizationResponseIssParameterSupported,
         },
       });
-      if (!updated) {
+      if (!result.updated) {
         throw new InvalidRequestError(
           "MCP server configuration changed while starting OAuth. Try again.",
         );
@@ -1144,72 +1198,10 @@ export class GatewayMcpOAuthService {
       };
     }
 
-    if (isIssuerChanged) {
-      await this.revokePriorIssuerTokensBestEffort(
-        params.organizationId,
-        params.server,
-      );
-    }
-
     // Automatic mode priority per MCP 2026-07-28 Client Registration:
-    // 1. CIMD when AS supports it and Langfuse has a public HTTPS metadata URL.
-    const cimdUrl = GatewayMcpOAuthService.getClientMetadataDocumentUrl();
-    if (
-      params.discovery.clientIdMetadataDocumentSupported &&
-      isPublicHttpsUrl(cimdUrl)
-    ) {
-      const nextSharedSecret = isIssuerChanged
-        ? null
-        : GatewayMcpOAuthService.encryptServerSecretPayload({
-            v: 1,
-            kind: "oauth_server",
-            clientSecret: null,
-            token: serverSecrets?.token ?? null,
-          });
-      const updated = await this.repo.updateServerOAuthRegistrationIfMatches({
-        organizationId: params.organizationId,
-        serverId: params.server.id,
-        expectedAuthType: params.expectedAuthType,
-        expectedUrlOrigin: params.expectedUrlOrigin,
-        expectedRegistrationMode: "automatic",
-        clearUserCredentials:
-          isIssuerChanged && params.expectedAuthType === "OAUTH_USER",
-        nextEncryptedCredential: nextSharedSecret,
-        oauthConfigPatch: {
-          clientId: cimdUrl,
-          hasClientSecret: false,
-          tokenEndpointAuthMethod: "none",
-          resolvedRegistrationType: "cimd",
-          issuer: params.discovery.issuer,
-          authorizationEndpoint: params.discovery.authorizationEndpoint,
-          tokenEndpoint: params.discovery.tokenEndpoint,
-          revocationEndpoint: params.discovery.revocationEndpoint,
-          resource: params.discovery.resource,
-          authorizationResponseIssParameterSupported:
-            params.discovery.authorizationResponseIssParameterSupported,
-          ...(isIssuerChanged
-            ? { connectedAt: null, tokenExpiresAt: null, grantedScopes: null }
-            : {}),
-        },
-      });
-      if (!updated) {
-        throw new InvalidRequestError(
-          "MCP server configuration changed while starting OAuth. Try again.",
-        );
-      }
-      if (isIssuerChanged) {
-        await invalidateGatewayMcpServerCache(params.organizationId, [
-          params.server.name,
-        ]);
-      }
-      return {
-        clientId: cimdUrl,
-        tokenEndpointAuthMethod: "none",
-        configuredScopes: existingConfig.scopes,
-      };
-    }
-
-    // 2. Reuse persisted DCR credentials if bound to the exact same AS issuer (SEP-2352).
+    // 1. Keep an existing working DCR registration bound to the exact same AS issuer
+    //    so existing member/shared refresh tokens are not silently invalidated if the
+    //    AS later starts advertising CIMD (SEP-2352).
     if (
       existingConfig.resolvedRegistrationType === "dcr" &&
       !isIssuerChanged &&
@@ -1222,7 +1214,7 @@ export class GatewayMcpOAuthService {
           Boolean(serverSecrets?.clientSecret),
           params.discovery.tokenEndpointAuthMethodsSupported,
         );
-      const updated = await this.repo.updateServerOAuthRegistrationIfMatches({
+      const result = await this.repo.updateServerOAuthRegistrationIfMatches({
         organizationId: params.organizationId,
         serverId: params.server.id,
         expectedAuthType: params.expectedAuthType,
@@ -1237,7 +1229,7 @@ export class GatewayMcpOAuthService {
             params.discovery.authorizationResponseIssParameterSupported,
         },
       });
-      if (!updated) {
+      if (!result.updated) {
         throw new InvalidRequestError(
           "MCP server configuration changed while starting OAuth. Try again.",
         );
@@ -1245,6 +1237,64 @@ export class GatewayMcpOAuthService {
       return {
         clientId: existingConfig.clientId,
         tokenEndpointAuthMethod: authMethod,
+        configuredScopes: existingConfig.scopes,
+      };
+    }
+
+    // 2. CIMD when AS supports it and Langfuse has a public HTTPS metadata URL.
+    const cimdUrl = GatewayMcpOAuthService.getClientMetadataDocumentUrl();
+    if (
+      params.discovery.clientIdMetadataDocumentSupported &&
+      isPublicHttpsUrl(cimdUrl)
+    ) {
+      const isClientBindingChanged =
+        isIssuerChanged ||
+        (Boolean(existingConfig.clientId) &&
+          existingConfig.clientId !== cimdUrl);
+      const result = await this.repo.updateServerOAuthRegistrationIfMatches({
+        organizationId: params.organizationId,
+        serverId: params.server.id,
+        expectedAuthType: params.expectedAuthType,
+        expectedUrlOrigin: params.expectedUrlOrigin,
+        expectedRegistrationMode: "automatic",
+        clearUserCredentials:
+          isClientBindingChanged && params.expectedAuthType === "OAUTH_USER",
+        ...(isClientBindingChanged ? { nextEncryptedCredential: null } : {}),
+        oauthConfigPatch: {
+          clientId: cimdUrl,
+          hasClientSecret: false,
+          tokenEndpointAuthMethod: "none",
+          resolvedRegistrationType: "cimd",
+          issuer: params.discovery.issuer,
+          authorizationEndpoint: params.discovery.authorizationEndpoint,
+          tokenEndpoint: params.discovery.tokenEndpoint,
+          revocationEndpoint: params.discovery.revocationEndpoint,
+          resource: params.discovery.resource,
+          authorizationResponseIssParameterSupported:
+            params.discovery.authorizationResponseIssParameterSupported,
+          ...(isClientBindingChanged
+            ? { connectedAt: null, tokenExpiresAt: null, grantedScopes: null }
+            : {}),
+        },
+      });
+      if (!result.updated) {
+        throw new InvalidRequestError(
+          "MCP server configuration changed while starting OAuth. Try again.",
+        );
+      }
+      if (isClientBindingChanged) {
+        await invalidateGatewayMcpServerCache(params.organizationId, [
+          params.server.name,
+        ]);
+        this.scheduleRemovedOAuthRevocation({
+          removedOAuth: result.removedOAuth,
+          revokeSharedToken: params.expectedAuthType === "OAUTH_SHARED",
+          revokeUserTokens: params.expectedAuthType === "OAUTH_USER",
+        });
+      }
+      return {
+        clientId: cimdUrl,
+        tokenEndpointAuthMethod: "none",
         configuredScopes: existingConfig.scopes,
       };
     }
@@ -1262,23 +1312,28 @@ export class GatewayMcpOAuthService {
       supportedAuthMethods: params.discovery.tokenEndpointAuthMethodsSupported,
     });
 
+    const isClientBindingChanged =
+      isIssuerChanged ||
+      (Boolean(existingConfig.clientId) &&
+        existingConfig.clientId !== dcrResult.clientId);
+
     const nextServerSecrets = GatewayMcpOAuthService.encryptServerSecretPayload(
       {
         v: 1,
         kind: "oauth_server",
         clientSecret: dcrResult.clientSecret,
-        token: isIssuerChanged ? null : (serverSecrets?.token ?? null),
+        token: null,
       },
     );
 
-    const updated = await this.repo.updateServerOAuthRegistrationIfMatches({
+    const result = await this.repo.updateServerOAuthRegistrationIfMatches({
       organizationId: params.organizationId,
       serverId: params.server.id,
       expectedAuthType: params.expectedAuthType,
       expectedUrlOrigin: params.expectedUrlOrigin,
       expectedRegistrationMode: "automatic",
       clearUserCredentials:
-        isIssuerChanged && params.expectedAuthType === "OAUTH_USER",
+        isClientBindingChanged && params.expectedAuthType === "OAUTH_USER",
       nextEncryptedCredential: nextServerSecrets,
       oauthConfigPatch: {
         clientId: dcrResult.clientId,
@@ -1292,20 +1347,25 @@ export class GatewayMcpOAuthService {
         resource: params.discovery.resource,
         authorizationResponseIssParameterSupported:
           params.discovery.authorizationResponseIssParameterSupported,
-        ...(isIssuerChanged
+        ...(isClientBindingChanged
           ? { connectedAt: null, tokenExpiresAt: null, grantedScopes: null }
           : {}),
       },
     });
-    if (!updated) {
+    if (!result.updated) {
       throw new InvalidRequestError(
         "MCP server configuration changed while starting OAuth. Try again.",
       );
     }
-    if (isIssuerChanged) {
+    if (isClientBindingChanged) {
       await invalidateGatewayMcpServerCache(params.organizationId, [
         params.server.name,
       ]);
+      this.scheduleRemovedOAuthRevocation({
+        removedOAuth: result.removedOAuth,
+        revokeSharedToken: params.expectedAuthType === "OAUTH_SHARED",
+        revokeUserTokens: params.expectedAuthType === "OAUTH_USER",
+      });
     }
 
     return {
@@ -1313,36 +1373,6 @@ export class GatewayMcpOAuthService {
       tokenEndpointAuthMethod: dcrResult.tokenEndpointAuthMethod,
       configuredScopes: existingConfig.scopes,
     };
-  }
-
-  private async revokePriorIssuerTokensBestEffort(
-    organizationId: string,
-    server: GatewayMcpServerWithCredentialsRecord,
-  ): Promise<void> {
-    if (server.authType === "OAUTH_SHARED" && server.oauthConfig) {
-      const secrets = GatewayMcpOAuthService.decryptServerSecretPayload(
-        server.encryptedCredential,
-      );
-      if (secrets?.token) {
-        await this.revokeTokenBestEffort({
-          oauthConfig: server.oauthConfig,
-          clientSecret: secrets.clientSecret ?? null,
-          token: secrets.token,
-        });
-      }
-      return;
-    }
-
-    if (server.authType === "OAUTH_USER" && server.oauthConfig) {
-      const rows = await this.repo.listAllUserEncryptedCredentials({
-        organizationId,
-        serverId: server.id,
-      });
-      await this.revokeEncryptedUserTokensBestEffort({
-        server,
-        encryptedCredentials: rows.map((row) => row.encryptedCredential),
-      });
-    }
   }
 
   private async refreshWithLock(params: {

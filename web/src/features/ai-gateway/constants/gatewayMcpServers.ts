@@ -42,7 +42,7 @@ export const GATEWAY_MCP_OAUTH_CALLBACK_PATH =
   "/api/ai-gateway/mcp/oauth/callback";
 
 export const GATEWAY_MCP_OAUTH_CLIENT_METADATA_PATH =
-  "/api/public/ai-gateway/mcp/oauth/client-metadata.json";
+  "/api/ai-gateway/mcp/oauth/client-metadata.json";
 
 export const GATEWAY_MCP_DEFAULT_AUTH_HEADER_NAME = "Authorization";
 

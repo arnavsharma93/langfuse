@@ -432,7 +432,7 @@ describe("GatewayMcpOAuthService protocol flows", () => {
 
     const authUrl = new URL(started.authorizationUrl);
     expect(authUrl.searchParams.get("client_id")).toBe(
-      "https://cloud.langfuse.com/api/public/ai-gateway/mcp/oauth/client-metadata.json",
+      "https://cloud.langfuse.com/api/ai-gateway/mcp/oauth/client-metadata.json",
     );
     expect(authUrl.searchParams.get("resource")).toBe(
       "https://mcp.example.com/mcp",
@@ -704,5 +704,174 @@ describe("GatewayMcpOAuthService protocol flows", () => {
 
     expect(dead).toEqual({ status: "missing" });
     expect(fake.getUserCredential()).toBeNull();
+  });
+
+  it("keeps existing DCR binding when AS adds CIMD, and clears/revokes user tokens when AS drops CIMD", async () => {
+    const userToken = GatewayMcpOAuthService.encryptUserTokenPayload({
+      v: 1,
+      kind: "oauth_token",
+      accessToken: "at_existing",
+      refreshToken: "rt_existing",
+      tokenType: "Bearer",
+      expiresAt: Date.now() + 3_600_000,
+      scope: "read",
+      issuer: "https://as.example.com",
+    });
+
+    // 1) Existing DCR server stays on DCR when AS later starts advertising CIMD.
+    const dcrFake = createFakeOAuthPrisma({
+      id: "srv-dcr",
+      organizationId: "org-1",
+      name: "linear-dcr",
+      url: "https://mcp.example.com/mcp",
+      authType: "OAUTH_USER",
+      authHeaderName: null,
+      authHeaderPrefix: null,
+      oauthConfig: {
+        ...defaultStoredOAuthConfig("automatic"),
+        resolvedRegistrationType: "dcr",
+        clientId: "dcr-existing-1",
+        issuer: "https://as.example.com",
+        authorizationEndpoint: "https://as.example.com/authorize",
+        tokenEndpoint: "https://as.example.com/token",
+        tokenEndpointAuthMethod: "none",
+      },
+      encryptedCredential: null,
+      disabledCapabilities: [],
+      createdBy: "user-1",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    dcrFake.setUserCredential({
+      encryptedCredential: userToken,
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 401,
+          headers: {
+            "www-authenticate":
+              'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          resource: "https://mcp.example.com/mcp",
+          authorization_servers: ["https://as.example.com"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          issuer: "https://as.example.com",
+          authorization_endpoint: "https://as.example.com/authorize",
+          token_endpoint: "https://as.example.com/token",
+          code_challenge_methods_supported: ["S256"],
+          client_id_metadata_document_supported: true,
+        }),
+      );
+
+    const dcrService = new GatewayMcpOAuthService(dcrFake.prisma);
+    const keptDcr = await dcrService.startAuthorization({
+      organizationId: "org-1",
+      serverId: "srv-dcr",
+      session: testSession,
+    });
+    expect(
+      new URL(keptDcr.authorizationUrl).searchParams.get("client_id"),
+    ).toBe("dcr-existing-1");
+    expect(dcrFake.getUserCredential()).not.toBeNull();
+
+    // 2) Existing CIMD server falling back to DCR when AS drops CIMD clears & revokes user tokens.
+    const cimdFake = createFakeOAuthPrisma({
+      id: "srv-cimd",
+      organizationId: "org-1",
+      name: "linear-cimd",
+      url: "https://mcp.example.com/mcp",
+      authType: "OAUTH_USER",
+      authHeaderName: null,
+      authHeaderPrefix: null,
+      oauthConfig: {
+        ...defaultStoredOAuthConfig("automatic"),
+        resolvedRegistrationType: "cimd",
+        clientId:
+          "https://cloud.langfuse.com/api/ai-gateway/mcp/oauth/client-metadata.json",
+        issuer: "https://as.example.com",
+        authorizationEndpoint: "https://as.example.com/authorize",
+        tokenEndpoint: "https://as.example.com/token",
+        revocationEndpoint: "https://as.example.com/revoke",
+        tokenEndpointAuthMethod: "none",
+      },
+      encryptedCredential: null,
+      disabledCapabilities: [],
+      createdBy: "user-1",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    cimdFake.setUserCredential({
+      encryptedCredential: userToken,
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    const revokedBodies: string[] = [];
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 401,
+          headers: {
+            "www-authenticate":
+              'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          resource: "https://mcp.example.com/mcp",
+          authorization_servers: ["https://as.example.com"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          issuer: "https://as.example.com",
+          authorization_endpoint: "https://as.example.com/authorize",
+          token_endpoint: "https://as.example.com/token",
+          revocation_endpoint: "https://as.example.com/revoke",
+          registration_endpoint: "https://as.example.com/register",
+          code_challenge_methods_supported: ["S256"],
+          client_id_metadata_document_supported: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            client_id: "dcr-fallback-2",
+            token_endpoint_auth_method: "none",
+          },
+          201,
+        ),
+      )
+      .mockImplementationOnce(async (url, init) => {
+        if (String(url) === "https://as.example.com/revoke") {
+          revokedBodies.push(String(init?.body ?? ""));
+        }
+        return new Response(null, { status: 200 });
+      });
+
+    const cimdService = new GatewayMcpOAuthService(cimdFake.prisma);
+    const switchedToDcr = await cimdService.startAuthorization({
+      organizationId: "org-1",
+      serverId: "srv-cimd",
+      session: testSession,
+    });
+    expect(
+      new URL(switchedToDcr.authorizationUrl).searchParams.get("client_id"),
+    ).toBe("dcr-fallback-2");
+    expect(cimdFake.getUserCredential()).toBeNull();
+    await vi.waitFor(() => {
+      expect(revokedBodies).toHaveLength(1);
+    });
+    expect(revokedBodies[0]).toContain("token=rt_existing");
   });
 });

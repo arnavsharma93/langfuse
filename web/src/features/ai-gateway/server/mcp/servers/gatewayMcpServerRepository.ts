@@ -1,3 +1,4 @@
+import { LangfuseNotFoundError } from "@langfuse/shared";
 import {
   type GatewayMcpAuthType,
   type GatewayMcpCapability,
@@ -56,6 +57,34 @@ export type GatewayMcpUserCredentialHint = {
 export type GatewayMcpServerWithCredentialsRecord = GatewayMcpServerRecord & {
   encryptedCredential: string | null;
 };
+
+/** Snapshot of OAuth credentials removed by a committed write, used for post-commit RFC 7009 revocation. */
+export type RemovedOAuthCredentialsSnapshot = {
+  authType: GatewayMcpAuthType;
+  oauthConfig: GatewayMcpStoredOAuthConfig | null;
+  encryptedCredential: string | null;
+  userEncryptedCredentials: string[];
+};
+
+const defaultOAuthConfigForPatch = (
+  registrationMode: "automatic" | "static",
+): GatewayMcpStoredOAuthConfig => ({
+  registrationMode,
+  clientId: null,
+  hasClientSecret: false,
+  scopes: null,
+  tokenEndpointAuthMethod: null,
+  resolvedRegistrationType: null,
+  issuer: null,
+  authorizationEndpoint: null,
+  tokenEndpoint: null,
+  revocationEndpoint: null,
+  resource: null,
+  authorizationResponseIssParameterSupported: false,
+  connectedAt: null,
+  tokenExpiresAt: null,
+  grantedScopes: null,
+});
 
 export class GatewayMcpServerRepository {
   constructor(private readonly prisma: PrismaClient) {}
@@ -213,11 +242,19 @@ export class GatewayMcpServerRepository {
     authHeaderName?: string | null;
     authHeaderPrefix?: string | null;
     oauthConfig?: GatewayMcpStoredOAuthConfig | null;
+    oauthConfigPatch?: Partial<GatewayMcpStoredOAuthConfig>;
     encryptedCredential?: string | null;
+    transformEncryptedCredential?: (
+      currentEncryptedCredential: string | null,
+    ) => string | null;
     disabledCapabilities?: GatewayMcpCapability[];
     clearUserCredentials?: boolean;
-  }): Promise<GatewayMcpServerRecord> {
-    const updateData: Prisma.GatewayMcpServerUpdateInput = {
+    captureRemovedOAuth?: boolean;
+  }): Promise<{
+    server: GatewayMcpServerRecord;
+    removedOAuth: RemovedOAuthCredentialsSnapshot | null;
+  }> {
+    const baseUpdateData: Prisma.GatewayMcpServerUpdateInput = {
       ...(params.name !== undefined ? { name: params.name } : {}),
       ...(params.url !== undefined ? { url: params.url } : {}),
       ...(params.authType !== undefined ? { authType: params.authType } : {}),
@@ -238,21 +275,64 @@ export class GatewayMcpServerRepository {
         : {}),
     };
 
-    if (!params.clearUserCredentials) {
+    const needsTransaction = Boolean(
+      params.clearUserCredentials ||
+      params.oauthConfigPatch ||
+      params.transformEncryptedCredential ||
+      params.captureRemovedOAuth,
+    );
+
+    if (!needsTransaction) {
       const row = await this.prisma.gatewayMcpServer.update({
         where: {
           id: params.id,
           organizationId: params.organizationId,
         },
-        data: updateData,
+        data: baseUpdateData,
         select: mcpServerSelectWithCredentials,
       });
-      return toSafeRecord(row);
+      return { server: toSafeRecord(row), removedOAuth: null };
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // Update the parent server row first to acquire its row lock in the same
-      // order as upsertUserCredential (FOR SHARE), preventing TOCTOU races and deadlocks.
+      // Lock the parent server row first in the same order as upsertUserCredential
+      // (FOR SHARE), preventing TOCTOU races, deadlocks, and stale-snapshot overwrites
+      // against concurrent OAuth token refreshes or registrations.
+      const [currentServer] = await tx.$queryRaw<
+        Array<{
+          auth_type: GatewayMcpAuthType;
+          oauth_config: unknown;
+          encrypted_credential: string | null;
+        }>
+      >`
+        SELECT "auth_type", "oauth_config", "encrypted_credential"
+        FROM "gateway_mcp_servers"
+        WHERE "id" = ${params.id} AND "organization_id" = ${params.organizationId}
+        FOR UPDATE
+      `;
+      if (!currentServer) {
+        throw new LangfuseNotFoundError("MCP server not found");
+      }
+
+      const currentOAuth = parseStoredOAuthConfig(currentServer.oauth_config);
+      const updateData: Prisma.GatewayMcpServerUpdateInput = {
+        ...baseUpdateData,
+      };
+      if (params.oauthConfigPatch !== undefined) {
+        updateData.oauthConfig = {
+          ...(currentOAuth ??
+            defaultOAuthConfigForPatch(
+              params.oauthConfigPatch.registrationMode ?? "automatic",
+            )),
+          ...params.oauthConfigPatch,
+        };
+      }
+      if (params.transformEncryptedCredential !== undefined) {
+        updateData.encryptedCredential = params.transformEncryptedCredential(
+          currentServer.encrypted_credential,
+        );
+      }
+
       const row = await tx.gatewayMcpServer.update({
         where: {
           id: params.id,
@@ -261,28 +341,96 @@ export class GatewayMcpServerRepository {
         data: updateData,
         select: mcpServerSelectWithCredentials,
       });
-      await tx.gatewayMcpUserCredential.deleteMany({
-        where: {
-          organizationId: params.organizationId,
-          serverId: params.id,
-        },
-      });
-      return toSafeRecord(row);
+
+      let deletedUserCredentials: string[] = [];
+      if (params.clearUserCredentials) {
+        if (currentServer.auth_type === "OAUTH_USER") {
+          const userRows = await tx.gatewayMcpUserCredential.findMany({
+            where: {
+              organizationId: params.organizationId,
+              serverId: params.id,
+            },
+            select: { encryptedCredential: true },
+          });
+          deletedUserCredentials = userRows.map((r) => r.encryptedCredential);
+        }
+        await tx.gatewayMcpUserCredential.deleteMany({
+          where: {
+            organizationId: params.organizationId,
+            serverId: params.id,
+          },
+        });
+      }
+
+      const removedOAuth: RemovedOAuthCredentialsSnapshot | null =
+        params.captureRemovedOAuth || params.clearUserCredentials
+          ? {
+              authType: currentServer.auth_type,
+              oauthConfig: currentOAuth,
+              encryptedCredential: currentServer.encrypted_credential,
+              userEncryptedCredentials: deletedUserCredentials,
+            }
+          : null;
+
+      return { server: toSafeRecord(row), removedOAuth };
     });
   }
 
-  async delete(params: {
-    organizationId: string;
-    id: string;
-  }): Promise<GatewayMcpServerRecord> {
-    const row = await this.prisma.gatewayMcpServer.delete({
-      where: {
-        id: params.id,
-        organizationId: params.organizationId,
-      },
-      select: mcpServerSelectWithCredentials,
+  async delete(params: { organizationId: string; id: string }): Promise<{
+    server: GatewayMcpServerRecord;
+    removedOAuth: RemovedOAuthCredentialsSnapshot | null;
+  }> {
+    return this.prisma.$transaction(async (tx) => {
+      const [currentServer] = await tx.$queryRaw<
+        Array<{
+          auth_type: GatewayMcpAuthType;
+          oauth_config: unknown;
+          encrypted_credential: string | null;
+        }>
+      >`
+        SELECT "auth_type", "oauth_config", "encrypted_credential"
+        FROM "gateway_mcp_servers"
+        WHERE "id" = ${params.id} AND "organization_id" = ${params.organizationId}
+        FOR UPDATE
+      `;
+      if (!currentServer) {
+        throw new LangfuseNotFoundError("MCP server not found");
+      }
+
+      let userEncryptedCredentials: string[] = [];
+      if (currentServer.auth_type === "OAUTH_USER") {
+        const userRows = await tx.gatewayMcpUserCredential.findMany({
+          where: {
+            organizationId: params.organizationId,
+            serverId: params.id,
+          },
+          select: { encryptedCredential: true },
+        });
+        userEncryptedCredentials = userRows.map((r) => r.encryptedCredential);
+      }
+
+      const row = await tx.gatewayMcpServer.delete({
+        where: {
+          id: params.id,
+          organizationId: params.organizationId,
+        },
+        select: mcpServerSelectWithCredentials,
+      });
+
+      const currentOAuth = parseStoredOAuthConfig(currentServer.oauth_config);
+      const removedOAuth: RemovedOAuthCredentialsSnapshot | null =
+        currentServer.auth_type === "OAUTH_SHARED" ||
+        currentServer.auth_type === "OAUTH_USER"
+          ? {
+              authType: currentServer.auth_type,
+              oauthConfig: currentOAuth,
+              encryptedCredential: currentServer.encrypted_credential,
+              userEncryptedCredentials,
+            }
+          : null;
+
+      return { server: toSafeRecord(row), removedOAuth };
     });
-    return toSafeRecord(row);
   }
 
   async findUserEncryptedCredential(params: {
@@ -588,16 +736,20 @@ export class GatewayMcpServerRepository {
     oauthConfigPatch: Partial<GatewayMcpStoredOAuthConfig>;
     nextEncryptedCredential?: string | null;
     clearUserCredentials?: boolean;
-  }): Promise<boolean> {
+  }): Promise<
+    | { updated: false }
+    | { updated: true; removedOAuth: RemovedOAuthCredentialsSnapshot }
+  > {
     return this.prisma.$transaction(async (tx) => {
       const [currentServer] = await tx.$queryRaw<
         Array<{
           url: string;
           auth_type: GatewayMcpAuthType;
           oauth_config: unknown;
+          encrypted_credential: string | null;
         }>
       >`
-        SELECT "url", "auth_type", "oauth_config"
+        SELECT "url", "auth_type", "oauth_config", "encrypted_credential"
         FROM "gateway_mcp_servers"
         WHERE "id" = ${params.serverId} AND "organization_id" = ${params.organizationId}
         FOR UPDATE
@@ -610,36 +762,12 @@ export class GatewayMcpServerRepository {
         (currentOAuth?.registrationMode ?? "automatic") !==
           params.expectedRegistrationMode
       ) {
-        return false;
-      }
-
-      if (params.clearUserCredentials) {
-        await tx.gatewayMcpUserCredential.deleteMany({
-          where: {
-            organizationId: params.organizationId,
-            serverId: params.serverId,
-          },
-        });
+        return { updated: false };
       }
 
       const mergedConfig: GatewayMcpStoredOAuthConfig = {
-        ...(currentOAuth ?? {
-          registrationMode: params.expectedRegistrationMode,
-          clientId: null,
-          hasClientSecret: false,
-          scopes: null,
-          tokenEndpointAuthMethod: null,
-          resolvedRegistrationType: null,
-          issuer: null,
-          authorizationEndpoint: null,
-          tokenEndpoint: null,
-          revocationEndpoint: null,
-          resource: null,
-          authorizationResponseIssParameterSupported: false,
-          connectedAt: null,
-          tokenExpiresAt: null,
-          grantedScopes: null,
-        }),
+        ...(currentOAuth ??
+          defaultOAuthConfigForPatch(params.expectedRegistrationMode)),
         ...params.oauthConfigPatch,
       };
       await tx.gatewayMcpServer.update({
@@ -655,20 +783,34 @@ export class GatewayMcpServerRepository {
         },
         select: { id: true },
       });
-      return true;
-    });
-  }
 
-  async listAllUserEncryptedCredentials(params: {
-    organizationId: string;
-    serverId: string;
-  }): Promise<Array<{ userId: string; encryptedCredential: string }>> {
-    return this.prisma.gatewayMcpUserCredential.findMany({
-      where: {
-        organizationId: params.organizationId,
-        serverId: params.serverId,
-      },
-      select: { userId: true, encryptedCredential: true },
+      let deletedUserCredentials: string[] = [];
+      if (params.clearUserCredentials) {
+        const userRows = await tx.gatewayMcpUserCredential.findMany({
+          where: {
+            organizationId: params.organizationId,
+            serverId: params.serverId,
+          },
+          select: { encryptedCredential: true },
+        });
+        deletedUserCredentials = userRows.map((r) => r.encryptedCredential);
+        await tx.gatewayMcpUserCredential.deleteMany({
+          where: {
+            organizationId: params.organizationId,
+            serverId: params.serverId,
+          },
+        });
+      }
+
+      return {
+        updated: true,
+        removedOAuth: {
+          authType: currentServer.auth_type,
+          oauthConfig: currentOAuth,
+          encryptedCredential: currentServer.encrypted_credential,
+          userEncryptedCredentials: deletedUserCredentials,
+        },
+      };
     });
   }
 

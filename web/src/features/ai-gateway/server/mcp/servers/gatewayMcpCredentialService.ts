@@ -257,9 +257,17 @@ export class GatewayMcpCredentialService {
       userIds: [userId],
     });
 
-    await this.oauthService.revokeEncryptedUserTokensBestEffort({
-      server,
-      encryptedCredentials: deletedRows.map((row) => row.encryptedCredential),
+    this.oauthService.scheduleRemovedOAuthRevocation({
+      removedOAuth: {
+        authType: server.authType,
+        oauthConfig: server.oauthConfig,
+        encryptedCredential: server.encryptedCredential,
+        userEncryptedCredentials: deletedRows.map(
+          (row) => row.encryptedCredential,
+        ),
+      },
+      revokeSharedToken: false,
+      revokeUserTokens: true,
     });
 
     await Promise.all([
@@ -360,9 +368,17 @@ export class GatewayMcpCredentialService {
       userIds: uniqueUserIds,
     });
 
-    await this.oauthService.revokeEncryptedUserTokensBestEffort({
-      server,
-      encryptedCredentials: deletedRows.map((row) => row.encryptedCredential),
+    this.oauthService.scheduleRemovedOAuthRevocation({
+      removedOAuth: {
+        authType: server.authType,
+        oauthConfig: server.oauthConfig,
+        encryptedCredential: server.encryptedCredential,
+        userEncryptedCredentials: deletedRows.map(
+          (row) => row.encryptedCredential,
+        ),
+      },
+      revokeSharedToken: false,
+      revokeUserTokens: true,
     });
 
     await Promise.all([

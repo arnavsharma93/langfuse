@@ -954,12 +954,14 @@ describe("AI gateway MCP 2026-07-28 end-to-end", () => {
         );
         expect(sharedAfterRefresh.status).toBe(200);
 
-        // 5) Admin disconnects shared OAuth -> upstream /revoke called, next call returns HTTP 200 JSON-RPC -32603.
+        // 5) Admin disconnects shared OAuth -> upstream /revoke called off request path, next call returns HTTP 200 JSON-RPC -32603.
         await suite.admin.caller.aiGateway.mcp.disconnectSharedOAuth({
           orgId: ORGANIZATION_ID,
           id: sharedServer.id,
         });
-        expect(mockOAuth.revokedTokens.length).toBeGreaterThanOrEqual(1);
+        await waitForExpect(() => {
+          expect(mockOAuth.revokedTokens.length).toBeGreaterThanOrEqual(1);
+        });
         const sharedAfterDisconnect = await callGateway(
           sharedName,
           memberGatewayKey.secretKey,

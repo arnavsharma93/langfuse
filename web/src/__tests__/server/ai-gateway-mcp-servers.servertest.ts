@@ -484,12 +484,63 @@ describe("AI Gateway MCP servers tRPC router", () => {
     expect(JSON.stringify(viewerDetail)).not.toContain("encryptedCredential");
 
     // VIEWER cannot disconnect shared OAuth.
-    await expect(
+    await expectTrpcError(
       viewerCaller.aiGateway.mcp.disconnectSharedOAuth({
         orgId,
         id: sharedServer.id,
       }),
-    ).rejects.toThrow(/permission|forbidden|access/i);
+      403,
+      /permission|forbidden|access/i,
+    );
+
+    // Non-auth Settings update must not rewrite encryptedCredential (preserves
+    // concurrent token refresh compare-and-swap) or drop runtime OAuth metadata.
+    const rawBefore = await prisma.gatewayMcpServer.findUniqueOrThrow({
+      where: { id: sharedServer.id },
+      select: { encryptedCredential: true, oauthConfig: true },
+    });
+    const connectedAt = "2026-12-14T20:00:00.000Z";
+    await prisma.gatewayMcpServer.update({
+      where: { id: sharedServer.id },
+      data: {
+        oauthConfig: {
+          ...(rawBefore.oauthConfig as Record<string, unknown>),
+          issuer: "https://as.example.com",
+          connectedAt,
+        },
+      },
+    });
+    const updatedNonAuth = await ownerCaller.aiGateway.mcp.update({
+      orgId,
+      id: sharedServer.id,
+      disabledCapabilities: ["RESOURCES"],
+    });
+    expect(updatedNonAuth.disabledCapabilities).toEqual(["RESOURCES"]);
+    expect(updatedNonAuth.oauthConfig?.connectedAt).toBe(connectedAt);
+    const rawAfter = await prisma.gatewayMcpServer.findUniqueOrThrow({
+      where: { id: sharedServer.id },
+      select: { encryptedCredential: true },
+    });
+    expect(rawAfter.encryptedCredential).toBe(rawBefore.encryptedCredential);
+
+    // A failed Settings save (duplicate name) rolls back cleanly without clearing credentials.
+    await expectTrpcError(
+      ownerCaller.aiGateway.mcp.update({
+        orgId,
+        id: sharedServer.id,
+        name: "linear-oauth",
+        url: "https://8.8.8.8/mcp",
+      }),
+      409,
+      /already exists/i,
+    );
+    const rawAfterConflict = await prisma.gatewayMcpServer.findUniqueOrThrow({
+      where: { id: sharedServer.id },
+      select: { encryptedCredential: true },
+    });
+    expect(rawAfterConflict.encryptedCredential).toBe(
+      rawBefore.encryptedCredential,
+    );
   });
 });
 
