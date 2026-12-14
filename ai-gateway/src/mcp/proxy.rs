@@ -30,9 +30,9 @@ use super::{
     },
     protocol::{
         CapabilityDecision, MCP_METHOD_HEADER, MCP_NAME_HEADER, MCP_PARAM_HEADER_PREFIX,
-        MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_HEADER, ParsedMcpRequest,
-        check_request_capabilities, extract_response_outcome, filter_upstream_json_response,
-        needs_response_filtering, parse_mcp_request, validate_http_headers,
+        MCP_PROTOCOL_VERSION_HEADER, McpProtocolEra, ParsedMcpRequest, check_request_capabilities,
+        extract_response_outcome, filter_upstream_json_response, needs_response_filtering,
+        parse_mcp_request, validate_http_headers,
     },
     sse::relay_sse_response,
     telemetry::McpTelemetrySession,
@@ -64,7 +64,7 @@ pub(crate) async fn handle_mcp_post(
     }
 
     if let Err(rejection) = validate_http_headers(request.headers()) {
-        return json_mcp_response(rejection.status, rejection.body);
+        return json_mcp_response(rejection.status, rejection.body, None);
     }
 
     let reservation = match inference.try_reserve_memory("mcp_request") {
@@ -109,7 +109,7 @@ pub(crate) async fn handle_mcp_post(
     };
     let parsed = match parsed_result {
         Ok(parsed) => parsed,
-        Err(rejection) => return json_mcp_response(rejection.status, rejection.body),
+        Err(rejection) => return json_mcp_response(rejection.status, rejection.body, None),
     };
 
     let resolved = match inference
@@ -142,8 +142,10 @@ pub(crate) async fn handle_mcp_post(
 
     let forward_body = match decision {
         CapabilityDecision::Forward(body) => body,
-        CapabilityDecision::Synthetic(body) => return json_mcp_response(StatusCode::OK, body),
-        CapabilityDecision::DropNotification => return accepted_response(),
+        CapabilityDecision::Synthetic(body) => {
+            return json_mcp_response(StatusCode::OK, body, parsed.protocol_version);
+        }
+        CapabilityDecision::DropNotification => return accepted_response(parsed.protocol_version),
     };
 
     if resolved.server().credential_status() != McpCredentialStatus::Ready {
@@ -165,6 +167,8 @@ pub(crate) async fn handle_mcp_post(
 struct ForwardRequestInfo {
     id: Option<Value>,
     method: String,
+    era: McpProtocolEra,
+    protocol_version: Option<&'static str>,
     supports_url_elicitation: bool,
     auth_elicitation_attempted: bool,
 }
@@ -182,7 +186,7 @@ fn missing_credential_response(
     correlation: &mut RequestCorrelation,
 ) -> Response {
     if parsed.is_notification() {
-        return accepted_response();
+        return accepted_response(parsed.protocol_version);
     }
     let telemetry_session =
         McpTelemetrySession::start(inference.telemetry(), resolved, parsed, correlation);
@@ -191,6 +195,8 @@ fn missing_credential_response(
             server: resolved.server(),
             request_id: parsed.id.as_ref().unwrap_or(&Value::Null),
             method: &parsed.method,
+            era: parsed.era,
+            protocol_version: parsed.protocol_version,
             supports_url_elicitation: parsed.supports_url_elicitation,
             auth_elicitation_attempted: parsed.auth_elicitation_attempted,
             reason: CredentialErrorReason::Missing,
@@ -250,6 +256,8 @@ async fn forward_mcp_request(
         let req_info = ForwardRequestInfo {
             id: parsed.id,
             method: parsed.method,
+            era: parsed.era,
+            protocol_version: parsed.protocol_version,
             supports_url_elicitation: parsed.supports_url_elicitation,
             auth_elicitation_attempted: parsed.auth_elicitation_attempted,
         };
@@ -290,10 +298,16 @@ async fn forward_mcp_request(
     }
 
     if is_sse_content_type(upstream_response.headers()) {
+        let response_version = upstream_response
+            .status()
+            .is_success()
+            .then_some(req_info.protocol_version)
+            .flatten();
         return relay_sse_response(
             upstream_response,
             reservation,
             telemetry_session,
+            response_version,
             execution_limits.max_execution_time,
             execution_limits.stall_timeout,
         );
@@ -304,6 +318,7 @@ async fn forward_mcp_request(
         upstream_response,
         resolved.server(),
         &req_info.method,
+        req_info.protocol_version,
         reservation,
         telemetry_session,
         correlation,
@@ -341,13 +356,15 @@ fn handle_upstream_short_circuit(
             } else {
                 "Upstream MCP server rejected configured credentials (HTTP 401)"
             };
-            (reason, accepted_response())
+            (reason, accepted_response(req_info.protocol_version))
         } else {
             upstream_credential_error_response(
                 &UpstreamCredentialContext {
                     server,
                     request_id: req_info.id.as_ref().unwrap_or(&Value::Null),
                     method: &req_info.method,
+                    era: req_info.era,
+                    protocol_version: req_info.protocol_version,
                     supports_url_elicitation: req_info.supports_url_elicitation,
                     auth_elicitation_attempted: req_info.auth_elicitation_attempted,
                     reason: CredentialErrorReason::UpstreamRejected(status),
@@ -367,7 +384,7 @@ fn handle_upstream_short_circuit(
             StatusCode::ACCEPTED.as_u16(),
             McpObservationLevel::Default,
             None,
-            accepted_response(),
+            accepted_response(req_info.protocol_version),
         ));
     }
     None
@@ -437,6 +454,7 @@ async fn handle_buffered_upstream_response(
     upstream_response: reqwest::Response,
     server: &McpServerTarget,
     method: &str,
+    protocol_version: Option<&'static str>,
     mut reservation: MemoryReservation,
     telemetry_session: McpTelemetrySession,
     correlation: &RequestCorrelation,
@@ -516,11 +534,16 @@ async fn handle_buffered_upstream_response(
     let delivery_deadline =
         tokio::time::Instant::now() + remaining_after_parse.max(execution_limits.stall_timeout);
 
+    let response_version = upstream_status
+        .is_success()
+        .then_some(protocol_version)
+        .flatten();
     finalize_buffered_response(
         processed,
         upstream_status,
         content_type,
         retry_after,
+        response_version,
         telemetry_session,
         correlation,
         delivery_deadline,
@@ -538,6 +561,7 @@ fn finalize_buffered_response(
     upstream_status: StatusCode,
     content_type: Option<HeaderValue>,
     retry_after: Option<HeaderValue>,
+    protocol_version: Option<&'static str>,
     telemetry_session: McpTelemetrySession,
     correlation: &RequestCorrelation,
     delivery_deadline: tokio::time::Instant,
@@ -566,6 +590,7 @@ fn finalize_buffered_response(
                 bytes,
                 Some(HeaderValue::from_static("application/json")),
                 retry_after,
+                protocol_version,
                 delivery_deadline,
                 stall_timeout,
                 reservation,
@@ -603,6 +628,7 @@ fn finalize_buffered_response(
                 raw_bytes,
                 content_type,
                 retry_after,
+                protocol_version,
                 delivery_deadline,
                 stall_timeout,
                 reservation,
@@ -677,22 +703,28 @@ fn build_upstream_headers(
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json, text/event-stream"));
     headers.insert(header::ACCEPT, accept);
-    headers.insert(
-        HeaderName::from_static(MCP_PROTOCOL_VERSION_HEADER),
-        HeaderValue::from_static(MCP_PROTOCOL_VERSION),
-    );
-    if let Ok(method_value) = HeaderValue::from_str(&parsed.method) {
-        headers.insert(HeaderName::from_static(MCP_METHOD_HEADER), method_value);
+    if let Some(version) = parsed.protocol_version {
+        headers.insert(
+            HeaderName::from_static(MCP_PROTOCOL_VERSION_HEADER),
+            HeaderValue::from_static(version),
+        );
     }
-    if let Some(target_name) = &parsed.target_name
-        && let Ok(name_value) = HeaderValue::from_str(target_name)
-    {
-        headers.insert(HeaderName::from_static(MCP_NAME_HEADER), name_value);
+    if parsed.era == McpProtocolEra::Modern {
+        if let Ok(method_value) = HeaderValue::from_str(&parsed.method) {
+            headers.insert(HeaderName::from_static(MCP_METHOD_HEADER), method_value);
+        }
+        if let Some(target_name) = &parsed.target_name
+            && let Ok(name_value) = HeaderValue::from_str(target_name)
+        {
+            headers.insert(HeaderName::from_static(MCP_NAME_HEADER), name_value);
+        }
     }
 
     for (name, value) in incoming {
         let lower = name.as_str();
-        if lower.starts_with(MCP_PARAM_HEADER_PREFIX) || FORWARDED_TRACE_HEADERS.contains(&lower) {
+        let forward_param =
+            parsed.era == McpProtocolEra::Modern && lower.starts_with(MCP_PARAM_HEADER_PREFIX);
+        if forward_param || FORWARDED_TRACE_HEADERS.contains(&lower) {
             headers.append(name.clone(), value.clone());
         }
     }
