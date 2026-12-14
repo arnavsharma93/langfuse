@@ -1372,9 +1372,10 @@ export function defaultStoredOAuthConfig(
   };
 }
 
-export function parseWwwAuthenticateBearerChallenge(
-  headerValue: string | null,
-): { resourceMetadataUrl: string | null; scope: string | null } {
+function parseWwwAuthenticateBearerChallenge(headerValue: string | null): {
+  resourceMetadataUrl: string | null;
+  scope: string | null;
+} {
   if (!headerValue) return { resourceMetadataUrl: null, scope: null };
 
   const bearerMatch = /(?:^|,\s*)Bearer(?:\s+|$)/i.exec(headerValue);
@@ -1403,9 +1404,7 @@ export function parseWwwAuthenticateBearerChallenge(
   return { resourceMetadataUrl, scope };
 }
 
-export function buildProtectedResourceMetadataUrls(
-  serverUrl: string,
-): string[] {
+function buildProtectedResourceMetadataUrls(serverUrl: string): string[] {
   const parsed = new URL(serverUrl);
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   const urls: string[] = [];
@@ -1418,7 +1417,7 @@ export function buildProtectedResourceMetadataUrls(
   return urls;
 }
 
-export function buildAuthorizationServerMetadataUrls(issuer: string): string[] {
+function buildAuthorizationServerMetadataUrls(issuer: string): string[] {
   const parsed = new URL(issuer);
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   if (cleanPath.length > 0 && cleanPath !== "/") {
@@ -1434,7 +1433,7 @@ export function buildAuthorizationServerMetadataUrls(issuer: string): string[] {
   ];
 }
 
-export function selectAuthorizationScope(params: {
+function selectAuthorizationScope(params: {
   configuredScopes: string | null;
   challengeScope: string | null;
   prmScopesSupported: readonly string[];

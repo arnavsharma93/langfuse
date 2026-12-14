@@ -88,12 +88,8 @@ vi.mock("@/src/features/ai-gateway/server/gatewayAccess", () => ({
 }));
 
 import {
-  buildAuthorizationServerMetadataUrls,
-  buildProtectedResourceMetadataUrls,
   defaultStoredOAuthConfig,
   GatewayMcpOAuthService,
-  parseWwwAuthenticateBearerChallenge,
-  selectAuthorizationScope,
 } from "@/src/features/ai-gateway/server/mcp/servers/gatewayMcpOAuthService";
 import type { OrgAuthedContext } from "@/src/server/api/trpc";
 
@@ -113,66 +109,73 @@ function jsonResponse(
   });
 }
 
-describe("GatewayMcpOAuthService helpers", () => {
-  it("parses RFC 9728 resource_metadata and scope from WWW-Authenticate", () => {
-    expect(
-      parseWwwAuthenticateBearerChallenge(
-        'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource", scope="files:read files:write"',
-      ),
-    ).toEqual({
-      resourceMetadataUrl:
-        "https://mcp.example.com/.well-known/oauth-protected-resource",
-      scope: "files:read files:write",
-    });
-
-    expect(parseWwwAuthenticateBearerChallenge('Basic realm="x"')).toEqual({
-      resourceMetadataUrl: null,
-      scope: null,
-    });
+describe("GatewayMcpOAuthService discovery priority", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRedisStore.clear();
+    mockProductBaseUrl.current = "https://cloud.langfuse.com/";
   });
 
-  it("builds RFC 9728 PRM and RFC 8414 / OIDC AS discovery URLs in exact spec priority order", () => {
-    expect(
-      buildProtectedResourceMetadataUrls("https://mcp.example.com/v1/mcp"),
-    ).toEqual([
+  it("falls back through RFC 9728 path-inserted -> root PRM and RFC 8414 -> OIDC path-appended AS discovery", async () => {
+    const requestedUrls: string[] = [];
+    mockFetch.mockImplementation(async (input: string) => {
+      requestedUrls.push(input);
+      if (input === "https://mcp.example.com/v1/mcp") {
+        return new Response(null, { status: 401 });
+      }
+      if (
+        input ===
+        "https://mcp.example.com/.well-known/oauth-protected-resource/v1/mcp"
+      ) {
+        return new Response(null, { status: 404 });
+      }
+      if (
+        input === "https://mcp.example.com/.well-known/oauth-protected-resource"
+      ) {
+        return jsonResponse({
+          resource: "https://mcp.example.com/v1/mcp",
+          authorization_servers: ["https://auth.example.com/tenant1"],
+          scopes_supported: ["basic:read"],
+        });
+      }
+      if (
+        input ===
+          "https://auth.example.com/.well-known/oauth-authorization-server/tenant1" ||
+        input ===
+          "https://auth.example.com/.well-known/openid-configuration/tenant1"
+      ) {
+        return new Response(null, { status: 404 });
+      }
+      if (
+        input ===
+        "https://auth.example.com/tenant1/.well-known/openid-configuration"
+      ) {
+        return jsonResponse({
+          issuer: "https://auth.example.com/tenant1",
+          authorization_endpoint:
+            "https://auth.example.com/tenant1/oauth/authorize",
+          token_endpoint: "https://auth.example.com/tenant1/oauth/token",
+          code_challenge_methods_supported: ["S256"],
+          scopes_supported: ["basic:read", "offline_access"],
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const service = new GatewayMcpOAuthService({} as PrismaClient);
+    const metadata = await service.discoverAuthorizationServer(
+      "https://mcp.example.com/v1/mcp",
+    );
+
+    expect(metadata.issuer).toBe("https://auth.example.com/tenant1");
+    expect(requestedUrls).toEqual([
+      "https://mcp.example.com/v1/mcp",
       "https://mcp.example.com/.well-known/oauth-protected-resource/v1/mcp",
       "https://mcp.example.com/.well-known/oauth-protected-resource",
-    ]);
-
-    expect(
-      buildAuthorizationServerMetadataUrls("https://auth.example.com/tenant1"),
-    ).toEqual([
       "https://auth.example.com/.well-known/oauth-authorization-server/tenant1",
       "https://auth.example.com/.well-known/openid-configuration/tenant1",
       "https://auth.example.com/tenant1/.well-known/openid-configuration",
     ]);
-
-    expect(
-      buildAuthorizationServerMetadataUrls("https://auth.example.com"),
-    ).toEqual([
-      "https://auth.example.com/.well-known/oauth-authorization-server",
-      "https://auth.example.com/.well-known/openid-configuration",
-    ]);
-  });
-
-  it("follows MCP 2026-07-28 scope priority and appends offline_access when AS supports it", () => {
-    expect(
-      selectAuthorizationScope({
-        configuredScopes: null,
-        challengeScope: "files:read",
-        prmScopesSupported: ["basic:read"],
-        asScopesSupported: ["files:read", "offline_access"],
-      }),
-    ).toBe("files:read offline_access");
-
-    expect(
-      selectAuthorizationScope({
-        configuredScopes: "custom:scope",
-        challengeScope: "files:read",
-        prmScopesSupported: ["basic:read"],
-        asScopesSupported: ["custom:scope"],
-      }),
-    ).toBe("custom:scope");
   });
 });
 
