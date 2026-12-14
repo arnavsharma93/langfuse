@@ -9,6 +9,8 @@ import {
   getInAppAgentToolDisplayName,
   type InAppAgentToolCallContent,
 } from "@/src/features/in-app-agent/components/utils/utils";
+import { isInAppAgentBatchToolName } from "@langfuse/shared/in-app-agent";
+import { parseInAppAgentBatchArgs } from "./InAppAgentBatchToolCallDetails";
 
 export function InAppAgentToolCallCard({
   tool,
@@ -33,8 +35,21 @@ export function InAppAgentToolCallCard({
   const isApprovalSubmitting = approval?.status === "submitting";
   const isDecisionSubmitting = isApprovalSubmitting || activeDecision !== null;
   const displayName = getInAppAgentToolDisplayName(tool.name);
-  const approveLabel = `Approve ${displayName}?`;
-  const usedLabel = `Used ${displayName}`;
+  const batchStepCount = isInAppAgentBatchToolName(tool.name)
+    ? parseInAppAgentBatchArgs(tool.args)?.steps.length
+    : undefined;
+  const approveLabel =
+    batchStepCount !== undefined
+      ? `Approve ${batchStepCount} ${batchStepCount === 1 ? "step" : "steps"}?`
+      : `Approve ${displayName}?`;
+  const usedLabel =
+    batchStepCount !== undefined
+      ? `Ran ${batchStepCount} ${batchStepCount === 1 ? "step" : "steps"}`
+      : `Used ${displayName}`;
+  // A batch grant would cover arbitrary future steps, so batches are approved
+  // one at a time.
+  const alwaysAllowHandler =
+    batchStepCount !== undefined ? undefined : onAlwaysAllowToolCall;
 
   const decide = async (
     decision: NonNullable<typeof activeDecision>,
@@ -95,7 +110,7 @@ export function InAppAgentToolCallCard({
                 )}
                 Approve
               </Button>
-              {onAlwaysAllowToolCall ? (
+              {alwaysAllowHandler ? (
                 <Button
                   type="button"
                   size="sm"
@@ -106,7 +121,7 @@ export function InAppAgentToolCallCard({
                   disabled={isDisabled || isDecisionSubmitting}
                   aria-busy={activeDecision === "conversation"}
                   onClick={() => {
-                    decide("conversation", onAlwaysAllowToolCall).catch(
+                    decide("conversation", alwaysAllowHandler).catch(
                       () => undefined,
                     );
                   }}
@@ -144,7 +159,7 @@ export function InAppAgentToolCallCard({
                 Decline
               </Button>
             </div>
-            {onAlwaysAllowToolCall ? (
+            {alwaysAllowHandler ? (
               <p className="text-muted-foreground text-xs">
                 * Approves every use of this tool in this conversation.
               </p>

@@ -6,6 +6,10 @@ import { hasProjectAccessByRole } from "../../features/rbac/projectAccessRights"
 import { Role } from "../../db";
 import { IN_APP_AGENT_PRODUCT_URL_TOOL_NAME } from "../constants";
 import {
+  getInAppAgentBatchStepToolNames,
+  isInAppAgentBatchToolName,
+} from "../batch";
+import {
   buildInAppAgentToolApprovalEvent,
   type InAppAgentToolApprovalSource,
 } from "../approvalEvents";
@@ -493,6 +497,23 @@ export type InAppAgentLangfuseMcpToolName =
 export type InAppAgentPrefixedLangfuseMcpToolName =
   `langfuse_${InAppAgentLangfuseMcpToolName}`;
 
+/**
+ * List tools that page with `cursor` in and `meta.cursor` out. The batch tool
+ * only follows pagination for these.
+ */
+export const IN_APP_AGENT_CURSOR_PAGINATED_MCP_TOOL_NAMES =
+  new Set<InAppAgentLangfuseMcpToolName>([
+    "listObservations",
+    "listScores",
+    "listPrompts",
+    "listExperiments",
+    "listExperimentItems",
+  ]);
+
+/** Tools a batch may not call: UI-only results and approval-bound inputs. */
+export const IN_APP_AGENT_BATCH_EXCLUDED_MCP_TOOL_NAMES =
+  new Set<InAppAgentLangfuseMcpToolName>(["renderWidget"]);
+
 export const IN_APP_AGENT_LANGFUSE_MCP_TOOL_NAMES =
   new Set<InAppAgentLangfuseMcpToolName>(
     Object.keys(
@@ -657,13 +678,15 @@ export function createInAppAgentToolPolicy(params: {
 
 export function getInAppAgentMcpAllowedToolNames(
   policy: InAppAgentToolPolicy,
-  oneOffToolName?: InAppAgentLangfuseMcpToolName,
+  oneOffToolNames: Iterable<InAppAgentLangfuseMcpToolName> = [],
 ): InAppAgentLangfuseMcpToolName[] {
   const allowed = new Set<InAppAgentLangfuseMcpToolName>();
 
   // Keep the current approval first for legacy web pods that accept one tool.
-  if (oneOffToolName && policy.available.has(oneOffToolName)) {
-    allowed.add(oneOffToolName);
+  for (const oneOffToolName of oneOffToolNames) {
+    if (policy.available.has(oneOffToolName)) {
+      allowed.add(oneOffToolName);
+    }
   }
 
   for (const toolName of policy.autoApproved) {
@@ -675,6 +698,31 @@ export function getInAppAgentMcpAllowedToolNames(
   }
 
   return [...allowed];
+}
+
+/**
+ * MCP tools a human approval covers: the approved tool itself, or every step
+ * tool of an approved batch.
+ */
+export function getInAppAgentApprovedMcpToolNames(
+  approvalRequest: { toolName?: string; args?: unknown } | undefined,
+): InAppAgentLangfuseMcpToolName[] {
+  if (!approvalRequest) {
+    return [];
+  }
+
+  const toolNames = isInAppAgentBatchToolName(approvalRequest.toolName)
+    ? getInAppAgentBatchStepToolNames(approvalRequest.args)
+    : [approvalRequest.toolName];
+
+  return toolNames.flatMap((toolName) => {
+    const registryToolName = getInAppAgentRegistryToolName(
+      toolName === undefined || toolName.startsWith("langfuse_")
+        ? toolName
+        : `langfuse_${toolName}`,
+    );
+    return registryToolName ? [registryToolName] : [];
+  });
 }
 
 export function filterInAppAgentAvailableLangfuseMcpTools<TTool>(params: {
